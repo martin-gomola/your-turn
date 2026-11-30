@@ -200,21 +200,24 @@ function workerFolder(chat) {
 }
 
 // Returns the top-level chats, parent key -> children, child key -> parent, and the child keys whose parent was
-// inferred from the relay folder rather than named.
+// inferred from the relay folder rather than named. A named parent is looked up within the chat's own harness, and
+// a named parent that is not in `chats` leaves the chat on its own rather than guessing one from the folder.
 function deckDelegates(chats, canParent = () => true) {
-  const byId = new Map(chats.map((chat) => [chat.id, chat]));
+  const ref = (chat, id = chat.id) => `${chat.harness || ""}:${id}`;
+  const byId = new Map(chats.map((chat) => [ref(chat), chat]));
   const children = new Map();
   const parents = new Map();
   const inferred = new Set();
   const top = [];
   for (const chat of chats) {
-    let parent = chat.parent_id && byId.get(chat.parent_id);
-    const relay = !parent && (chat.cwd || "").split(WORKER_FOLDER);
+    let parent = chat.parent_id && byId.get(ref(chat, chat.parent_id));
+    const relay = !chat.parent_id && (chat.cwd || "").split(WORKER_FOLDER);
     if (relay?.length === 2) {
       const started = chat.started_at || "";
       const before = chats.filter((other) => other.cwd === relay[0] && (other.started_at || "") <= started);
       const active = before.filter((other) => other.status === "working" || (other.updated_at || "") >= started);
-      parent = (active.length ? active : before).sort((a, b) => (b.started_at || "").localeCompare(a.started_at || ""))[0];
+      parent = (active.length ? active : before).sort((a, b) =>
+        (b.started_at || "").localeCompare(a.started_at || "") || chatKey(b).localeCompare(chatKey(a)))[0];
     }
     if (!parent || parent === chat || !canParent(parent, chat)) { top.push(chat); continue; }
     const key = chatKey(parent);
@@ -232,12 +235,12 @@ function workerSlug(chat) {
 }
 
 const LIVE = ["working", "waiting"];
-const endedAt = (chat) => Date.parse(chat.turn_ended_at || chat.updated_at || "");
+const endedAt = (chat) => Date.parse(chat.turn_ended_at || "");
 
 // A worker's finished handoff was meant for its orchestrator, so once the orchestrator settled a later recorded
 // turn it no longer needs you; a worker whose worktree is gone is settled even with its orchestrator out of view.
 // A live run, a source-level approval or question, and a failed check are never superseded. A file mtime is no
-// turn end, so a parent without `turn_ended_at` supersedes nothing.
+// turn end, so a worker or parent without `turn_ended_at` supersedes nothing.
 function isSupersededSubtask(chat, parent) {
   if (LIVE.includes(chat.status) || chat.next_basis === "source" || chat.check_state === "failed") return false;
   if (chat.worktree_removed) return true;
@@ -248,18 +251,22 @@ function isSupersededSubtask(chat, parent) {
 }
 
 // Flags superseded subtasks on the chats as they arrive, so every view (rows, roll-ups, counts) reads one answer.
+// Judged against the same loop-free parent links the Board's run trees use.
 function markSuperseded(chats) {
   const { parents } = deckDelegates(chats);
+  breakParentCycles(chats, parents);
   for (const chat of chats) chat.superseded = isSupersededSubtask(chat, parents.get(chatKey(chat)));
   return chats;
 }
 
 // An unchecked subtask its orchestrator verified with a passing check after the subtask ended raises no warning;
-// an earlier or undated parent check never clears it, and a failed check always shows.
+// an earlier or undated parent check never clears it, nor does a parent with no recorded turn end (even when the
+// worktree is gone), and a failed check always shows.
 function effectiveCheckState(chat, parent) {
   const checked = Date.parse(parent?.check_passed_at || "");
   const ended = endedAt(chat);
-  const verified = Number.isFinite(checked) && Number.isFinite(ended) && checked > ended;
+  const verified = Number.isFinite(checked) && Number.isFinite(ended) && checked > ended
+    && Number.isFinite(Date.parse(parent?.turn_ended_at || ""));
   return chat.check_state === "unchecked" && verified && isSupersededSubtask(chat, parent) ? "" : chat.check_state || "";
 }
 
@@ -430,6 +437,162 @@ function deckCanReview(chat, kind, now = Date.now()) {
 
 function deckFallback(counts) {
   return counts.waiting || counts.working || counts.new ? "active" : counts.earlier ? "earlier" : "standby";
+}
+
+// Timestamps by instant when both are ISO dates (so "…:00.500Z" follows "…:00Z"), else as plain strings.
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T/;
+function compareTimes(a = "", b = "") {
+  const x = Date.parse(a), y = Date.parse(b);
+  return ISO_TIME.test(a) && ISO_TIME.test(b) && Number.isFinite(x) && Number.isFinite(y) ? Math.sign(x - y) : a.localeCompare(b);
+}
+
+// Session-start order: dated chats first, oldest first, then undated ones, ties by key.
+function startOrder(a, b) {
+  return !a.started_at - !b.started_at || compareTimes(a.started_at, b.started_at) || chatKey(a).localeCompare(chatKey(b));
+}
+
+// Removes, in place, the parent link of the earliest-started member of each parent loop (only possible through
+// named parents), so every chain ends at a root. Each chat is walked once.
+function breakParentCycles(chats, parents, inferred = new Set()) {
+  const byKey = new Map(chats.map((chat) => [chatKey(chat), chat]));
+  const resolved = new Set();
+  for (const chat of chats) {
+    const path = new Map();
+    let key = chatKey(chat);
+    while (parents.has(key) && !resolved.has(key) && !path.has(key)) { path.set(key, path.size); key = chatKey(parents.get(key)); }
+    if (path.has(key)) {
+      const cycle = [...path.keys()].slice(path.get(key)).map((each) => byKey.get(each));
+      const breaker = chatKey(cycle.sort(startOrder)[0]);
+      parents.delete(breaker);
+      inferred.delete(breaker);
+    }
+    for (const each of path.keys()) resolved.add(each);
+  }
+  return parents;
+}
+
+// Runs for the Board: each root chat with everything delegated under it (at any depth), from the full snapshot.
+// Parent loops are broken first, so every chat lands under exactly one root. Chats with no parent and no
+// descendants are `standalone`.
+function buildRunTrees(chats) {
+  const { parents, inferred } = deckDelegates(chats);
+  const byKey = new Map(chats.map((chat) => [chatKey(chat), chat]));
+  breakParentCycles(chats, parents, inferred);
+  const kids = new Map();
+  for (const [key, parent] of parents) {
+    if (!kids.has(chatKey(parent))) kids.set(chatKey(parent), []);
+    kids.get(chatKey(parent)).push(byKey.get(key));
+  }
+  const rootByKey = new Map();
+  for (const start of byKey.keys()) {
+    const path = [];
+    let key = start;
+    while (!rootByKey.has(key) && parents.has(key)) { path.push(key); key = chatKey(parents.get(key)); }
+    const root = rootByKey.get(key) ?? key;
+    for (const each of [...path, key]) rootByKey.set(each, root);
+  }
+  const runs = [];
+  const standalone = [];
+  for (const root of chats) {
+    const key = chatKey(root);
+    if (parents.has(key)) continue;
+    const descendants = [];
+    const stack = [[root, 1]];
+    while (stack.length) {
+      const [parent, depth] = stack.pop();
+      for (const chat of kids.get(chatKey(parent)) || []) {
+        descendants.push({ chat, key: chatKey(chat), parentKey: chatKey(parent), depth, inferred: inferred.has(chatKey(chat)) });
+        stack.push([chat, depth + 1]);
+      }
+    }
+    if (!descendants.length) { standalone.push(root); continue; }
+    descendants.sort((a, b) => startOrder(a.chat, b.chat));
+    runs.push({ key, root, descendants, allChats: [root, ...descendants.map((each) => each.chat)] });
+  }
+  return { runs, standalone, parents, inferred, rootByKey, byKey };
+}
+
+// Board callers pass the live `needsAttention` and `isNewResult`; these pure defaults keep the helpers testable.
+const boardCtx = (ctx) => ({ needsAttention: (chat) => Boolean(chat.needs_you) && !chat.superseded,
+  isNewResult: () => false, parents: null, ...ctx });
+
+// A step's honest state: an unknown, idle or unrecognized status is "unknown", never "done".
+function boardStepKind(chat, ctx = {}) {
+  const { needsAttention, isNewResult } = boardCtx(ctx);
+  if (needsAttention(chat)) return "waiting";
+  if (chat.check_state === "failed") return "failed";
+  if (chat.status === "interrupted") return "stopped";
+  if (chat.status === "working") return chat.quiet ? "quiet" : "working";
+  if (isNewResult(chat)) return "new";
+  return chat.status === "done" ? "done" : "unknown";
+}
+
+// The kind plus the check state, which stays visible even when the step needs you.
+function boardStepMeta(chat, parent, ctx = {}) {
+  const resolved = parent === undefined ? boardCtx(ctx).parents?.get(chatKey(chat)) || null : parent;
+  return { kind: boardStepKind(chat, ctx), checkState: effectiveCheckState(chat, resolved) };
+}
+
+// 0 failed or needs you, 1 quiet working, 2 working, 3 new result or an unsuperseded finished worker, 4 settled.
+// (A parent check never clears a failure, so `check_state === "failed"` is the effective failed state.)
+function boardRunUrgency(run, ctx = {}) {
+  const { needsAttention, isNewResult } = boardCtx(ctx);
+  const chats = run.allChats;
+  if (chats.some((chat) => chat.check_state === "failed" || needsAttention(chat))) return 0;
+  if (chats.some((chat) => chat.status === "working" && chat.quiet)) return 1;
+  if (chats.some((chat) => chat.status === "working")) return 2;
+  if (chats.some((chat) => isNewResult(chat)) || run.descendants.some(({ chat }) => chat.status === "done" && !chat.superseded)) return 3;
+  return 4;
+}
+
+// Active is anything short of settled; no time cutoff.
+function isActiveBoardRun(run, ctx = {}) {
+  return boardRunUrgency(run, ctx) < 4;
+}
+
+function sortBoardRuns(runs, ctx = {}) {
+  const latest = (run) => run.allChats.reduce((max, chat) => {
+    const at = chat.updated_at || chat.turn_ended_at || chat.started_at || "";
+    return compareTimes(at, max) > 0 ? at : max;
+  }, "");
+  const tiers = new Map(runs.map((run) => [run, [boardRunUrgency(run, ctx), latest(run)]]));
+  return [...runs].sort((a, b) => tiers.get(a)[0] - tiers.get(b)[0] || compareTimes(tiers.get(b)[1], tiers.get(a)[1])
+    || a.key.localeCompare(b.key));
+}
+
+// The Board's view of a run tree. `counts` are the unfiltered scope sizes for the scope chips; `runs` and
+// `standalone` hold only the selected scope after the project and search filters. A run stays whole when its root
+// or any descendant matches, and `matchedKeys` names the matching chats (empty when no filter is set). A filter
+// that finds nothing in an empty scope reports that scope's own empty reason, not "no_matches".
+function filterBoardTree(tree, { scope = "active", project = "", query = "" } = {}, ctx = {}) {
+  const filtering = Boolean(project || query.trim());
+  const matches = (chat) => (!project || chat.project === project) && filterInbox([chat], query).length > 0;
+  const matchedKeys = new Set();
+  const keep = (chats) => {
+    const hits = chats.filter(matches);
+    if (filtering) for (const chat of hits) matchedKeys.add(chatKey(chat));
+    return hits.length > 0;
+  };
+  const activeRuns = tree.runs.filter((run) => isActiveBoardRun(run, ctx));
+  const counts = { active: activeRuns.length, all: tree.runs.length, standalone: tree.standalone.length };
+  const pool = scope === "standalone" ? [] : scope === "all" ? tree.runs : activeRuns;
+  const runs = sortBoardRuns(pool.filter((run) => keep(run.allChats)), ctx);
+  const standalone = scope === "standalone" ? tree.standalone.filter((chat) => keep([chat])) : [];
+  const visible = scope === "standalone" ? standalone.length : runs.length;
+  const available = scope === "standalone" ? counts.standalone : pool.length;
+  const emptyReason = visible ? "" : filtering && available ? "no_matches" : scope === "standalone" ? "no_standalone"
+    : scope === "active" && tree.runs.length ? "no_active_runs" : "no_runs";
+  return { runs, standalone, matchedKeys, counts, emptyReason };
+}
+
+// More than three settled steps fold behind a disclosure; active, failed and matched steps always stay visible,
+// and `uncheckedCount` lets the disclosure summary still warn about unchecked work inside it.
+function foldSettledSteps(steps, matchedKeys = new Set()) {
+  const foldable = (step) => step.kind === "done" && !matchedKeys.has(step.key) && step.checkState !== "failed";
+  const folded = steps.filter(foldable);
+  if (folded.length <= 3) return { visible: steps, folded: [], uncheckedCount: 0 };
+  return { visible: steps.filter((step) => !foldable(step)), folded,
+    uncheckedCount: folded.filter((step) => step.checkState === "unchecked").length };
 }
 // End pure triage helpers.
 const params = new URLSearchParams(location.search);

@@ -132,3 +132,51 @@ test('subtask metrics sum time and output tokens compactly and say nothing when 
   assert.equal(context.subtaskMetrics([{}]), '');
   assert.equal(context.formatCompactTokens(520000), '520K');
 });
+
+test('a named parent is looked up within its own harness', () => {
+  const chats = [
+    { id: 'boss', harness: 'claude', cwd: '/r', started_at: '1' },
+    { id: 'sub', harness: 'codex', cwd: '/x', parent_id: 'boss', started_at: '2' },
+    { id: 'boss', harness: 'codex', key: 'codex:boss', cwd: '/y', started_at: '0' },
+    { id: 'sub2', harness: 'claude', cwd: '/x', parent_id: 'boss', started_at: '3' },
+  ];
+  const { parents } = context.deckDelegates(chats);
+  assert.equal(parents.get('sub').key, 'codex:boss');
+  assert.equal(parents.get('sub2').harness, 'claude');
+  // Without the codex parent, the codex subagent never links to the claude chat of the same id.
+  assert.deepEqual(ids(context.deckDelegates([chats[0], chats[1]]).top), ['boss', 'sub']);
+});
+
+test('a named parent that is missing leaves the worker on its own instead of guessing from the folder', () => {
+  const chats = [
+    { id: 'boss', cwd: '/r', started_at: '1' },
+    { id: 'worker', cwd: '/r/.delegate-code/a', parent_id: 'gone', started_at: '2' },
+  ];
+  const { top, parents, inferred } = context.deckDelegates(chats);
+  assert.deepEqual(ids(top), ['boss', 'worker']);
+  assert.equal(parents.size, 0);
+  assert.equal(inferred.size, 0);
+});
+
+test('repo parents that started together are chosen deterministically', () => {
+  const worker = { id: 'w', cwd: '/r/.relay/a', started_at: '2' };
+  const forward = context.deckDelegates([{ id: 'a', cwd: '/r', started_at: '1' }, { id: 'b', cwd: '/r', started_at: '1' }, worker]);
+  const reverse = context.deckDelegates([{ id: 'b', cwd: '/r', started_at: '1' }, { id: 'a', cwd: '/r', started_at: '1' }, worker]);
+  assert.equal(forward.parents.get('w').id, 'b');
+  assert.equal(reverse.parents.get('w').id, 'b');
+});
+
+test('a worker without a recorded turn end is not superseded or verified by its file mtime', () => {
+  const undated = staleWorker({ turn_ended_at: '', updated_at: '2026-11-27T11:00:00Z', check_state: 'unchecked' });
+  const passed = { ...settledBoss, check_passed_at: '2026-11-27T11:30:00Z' };
+  assert.equal(context.isSupersededSubtask(undated, passed), false);
+  assert.equal(context.effectiveCheckState(undated, passed), 'unchecked');
+});
+
+test('a removed worktree never lets a parent without a recorded turn end clear unchecked edits', () => {
+  const gone = staleWorker({ check_state: 'unchecked', worktree_removed: true });
+  const undatedBoss = { ...settledBoss, turn_ended_at: '', check_passed_at: '2026-11-27T11:30:00Z' };
+  assert.equal(context.isSupersededSubtask(gone, undatedBoss), true);
+  assert.equal(context.effectiveCheckState(gone, undatedBoss), 'unchecked');
+  assert.equal(context.effectiveCheckState(gone, { ...undatedBoss, turn_ended_at: '2026-11-27T12:00:00Z' }), '');
+});

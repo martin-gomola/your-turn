@@ -718,6 +718,7 @@ Inbox/chat scale in `tokens.css`.
 
 `tokens.css` owns the shared palette, type, spacing and motion values. `app.css` supplies structural
 layout, responsive adaptation and small optical adjustments. No UI framework or remote font dependency.
+The classes and tokens to reuse are indexed under [UI primitives](#ui-primitives).
 
 - Neutral warm-white / charcoal surfaces and neutral charcoal/grey or off-white/grey text. Green is
   navigation emphasis; orange waiting, purple working, teal new/passed, grey history, red failure.
@@ -744,6 +745,35 @@ layout, responsive adaptation and small optical adjustments. No UI framework or 
   share one rotation phase. Reduced motion disables all transitions and animations. No moving
   capsule, toy drift or parallax changes the approved composition.
 - Command/path highlighting remains inert selectable text; telemetry is not a billing or quota meter.
+
+### UI primitives
+
+Reuse rule: new UI elements and views compose from the classes below and the `tokens.css` variables
+instead of inventing one-off styles. Add a new class only when no existing primitive fits, and register
+it in this index in the same change. There is no separate component registry, preview app or UI
+library; `app.css` and `tokens.css` are the system. `tests/test_ui_primitives_index.py` checks that
+every name here exists.
+
+| Group | Primitives |
+| --- | --- |
+| Row | `.row`, `.row-body`, `.row-title`, `.row-description`, `.row-text`, `.row-tags`, `.row-project`, `.row-time`, `.row-dismiss`; nested `.subtask` and `.delegate-fold`; grouped `.list` with `.list-row`; `.disclosure-row` |
+| Status | `.glyph`; chat `.status-card` with `.status-head`, `.status-body`, `.status-kind`, `.status-text`, `.status-actions`; state attributes `data-section`, `data-status`, `data-quiet`, `data-check` |
+| Tag & Pill | `.tag` with `.tag--waiting`, `.tag--working`, `.tag--new`, `.tag--interrupted`, `.tag--reading`, `.tag--idle`, `.tag--dismissed`, `.tag--unknown`, `.tag--subtasks`; `.harness-pill`, `.evidence-chip`, `.beta-tag` |
+| Filter & Control | `.segments` with `.segment`; `.compact-filter`, `.select-field`, `.filters`, `.chip`, `.button`, `.icon-button`, `.open-codex`, `.open-codex--primary` |
+| Card & Surface | `.card`, `.outcome-card`, `.status-card`, `.list`, `.group` with `.group-title`, `.aside-panel`, `.decision-dialog`, `.undo-toast` |
+
+Token families in `tokens.css`:
+
+- Surfaces and text: `--color-bg`, `--color-bg-grouped`, `--color-surface`, `--color-separator`, `--color-text`, `--color-text-muted`, `--color-accent`.
+- Status: `--color-waiting`, `--color-working`, `--color-new`, `--color-danger`, `--color-history-fill`, `--color-on-status`.
+- Typography: `--font-sans`, `--font-mono`, `--text-xs` to `--text-xl`, `--weight-regular`, `--weight-semibold`, `--leading-normal`.
+- Spacing and insets: `--space-1` to `--space-6`, `--space-8`, `--content-inset`, `--page-inset`, `--page-inset-end`, `--inset-control`, `--inset-indicator`, `--icon-bleed`.
+- Radii: `--radius-sm`, `--radius-md`, `--radius-lg`, `--radius-pill`.
+- Sizes: `--size-icon`, `--size-glyph`, `--size-control`, `--size-hairline`, `--page-max`.
+- Motion: `--motion-fast`, `--motion-enter`, `--motion-status-working`, `--motion-pulse`.
+
+Deck alone redefines its own six step scale, `--space-1` to `--space-6`, on `body[data-view="deck"]`
+(see [Deck](#deck) and `tests/test_deck_spacing.py`).
 
 ## Accessibility
 
