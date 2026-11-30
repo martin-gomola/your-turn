@@ -4,11 +4,12 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../src/yourturn/static/app.js', import.meta.url), 'utf8');
-const context = vm.createContext({});
+const context = vm.createContext({ URLSearchParams, URL });
 vm.runInContext('function chatKey(chat) { return chat.key || chat.id; }\n' +
   source.slice(source.indexOf('const AWAY_DIGEST_MS'), source.indexOf('// End pure triage helpers.')) +
   '\nObject.assign(this, { buildRunTrees, boardStepKind, boardStepMeta, boardRunUrgency, isActiveBoardRun, sortBoardRuns,' +
-  ' filterBoardTree, foldSettledSteps, markSuperseded, runDescendants, stepStripItems, stepStripState, planSpineSummary, planSpineRollup });', context);
+  ' filterBoardTree, foldSettledSteps, markSuperseded, runDescendants, stepStripItems, stepStripState, planSpineSummary, planSpineRollup,' +
+  ' boardUrl, boardReturnQuery, parseBoardState, canUndoDismissedReminder, canBoardHistoryBack });', context);
 
 const ids = (chats) => Array.from(chats, (chat) => chat.id);
 const descendantIds = (run) => Array.from(run.descendants, (each) => each.key);
@@ -312,4 +313,46 @@ test('runDescendants returns a root run as built and a nested parent its own sub
   assert.deepEqual(Array.from(context.runDescendants(tree, 'mid'), (each) => [each.key, each.depth]), [['leaf', 1], ['deep', 2]]);
   assert.deepEqual(context.runDescendants(tree, 'deep').length, 0);
   assert.deepEqual(context.runDescendants(tree, 'missing').length, 0);
+});
+
+test('boardUrl leaves defaults out and encodes scope, project and search', () => {
+  assert.equal(context.boardUrl(), '/board');
+  assert.equal(context.boardUrl({ scope: 'active', project: '', query: '   ' }), '/board');
+  assert.equal(context.boardUrl({ scope: 'all' }), '/board?scope=all');
+  assert.equal(context.boardUrl({ scope: 'standalone', project: 'my app', query: ' a&b ' }), '/board?scope=standalone&project=my+app&q=a%26b');
+});
+
+test('boardReturnQuery always names the Board and carries only non-default state', () => {
+  assert.equal(context.boardReturnQuery(), '&view=board');
+  assert.equal(context.boardReturnQuery({ scope: 'active', project: 'x/y', query: 'fix' }), '&view=board&project=x%2Fy&q=fix');
+  assert.equal('/?thread=codex:1' + context.boardReturnQuery({ scope: 'all' }), '/?thread=codex:1&view=board&scope=all');
+});
+
+test('parseBoardState clamps an unknown scope and round-trips boardUrl and boardReturnQuery', () => {
+  assert.deepEqual({ ...context.parseBoardState('') }, { scope: 'active', project: '', query: '' });
+  assert.deepEqual({ ...context.parseBoardState('?scope=bogus&project=p') }, { scope: 'active', project: 'p', query: '' });
+  const state = { scope: 'standalone', project: 'my app', query: 'a&b' };
+  assert.deepEqual({ ...context.parseBoardState(context.boardUrl(state).split('?')[1]) }, state);
+  assert.deepEqual({ ...context.parseBoardState(new URLSearchParams('thread=k' + context.boardReturnQuery(state))) }, state);
+});
+
+test('canUndoDismissedReminder never clobbers a newer reminder or a dismissal another tab changed', () => {
+  assert.equal(context.canUndoDismissedReminder({ attention_key: 'a1' }, 'a1', 'a1'), true);
+  assert.equal(context.canUndoDismissedReminder(undefined, 'a1', 'a1'), true); // The chat left the snapshot.
+  assert.equal(context.canUndoDismissedReminder({}, 'a1', 'a1'), true); // The request was answered.
+  assert.equal(context.canUndoDismissedReminder({ attention_key: 'a2' }, 'a1', 'a1'), false); // A newer request.
+  assert.equal(context.canUndoDismissedReminder({ attention_key: 'a1' }, 'a1', undefined), false); // Restored elsewhere.
+  assert.equal(context.canUndoDismissedReminder({ attention_key: 'a1' }, 'a1', 'a2'), false); // Re-dismissed elsewhere.
+  assert.equal(context.canUndoDismissedReminder({ attention_key: 'a1' }, '', ''), false);
+});
+
+test('canBoardHistoryBack steps back only to the same Board view on this site', () => {
+  const origin = 'http://localhost:8787';
+  assert.equal(context.canBoardHistoryBack('http://localhost:8787/board', origin, '/board'), true);
+  assert.equal(context.canBoardHistoryBack('http://localhost:8787/board?scope=all&q=x', origin, '/board?scope=all&q=x'), true);
+  assert.equal(context.canBoardHistoryBack('https://example.com/board', origin, '/board'), false); // Another site.
+  assert.equal(context.canBoardHistoryBack('', origin, '/board'), false); // Pasted or typed: no referrer.
+  assert.equal(context.canBoardHistoryBack('http://localhost:8787/board?scope=all', origin, '/board'), false); // Another view.
+  assert.equal(context.canBoardHistoryBack('http://localhost:8787/?thread=x', origin, '/board'), false);
+  assert.equal(context.canBoardHistoryBack('not a url', origin, '/board'), false);
 });

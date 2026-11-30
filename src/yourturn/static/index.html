@@ -114,6 +114,7 @@ SOFTWARE.
     <span class="brand-name">Your Turn</span>
   </a>
   <a class="nav-link rail-action" id="nav-deck" href="/deck" aria-label="Deck" data-tooltip="Deck"><svg aria-hidden="true"><use href="#i-grid"/></svg><span class="nav-text">Deck <span class="nav-badge">Beta</span></span></a>
+  <a class="nav-link rail-action" id="nav-board" href="/board" aria-label="Board" data-tooltip="Board"><svg aria-hidden="true"><use href="#i-fleet"/></svg><span class="nav-text">Board <span class="nav-badge">Beta</span></span></a>
   <div class="deck-mode-switch" id="deck-mode-switch" role="group" aria-label="Deck mode" hidden>
     <button type="button" class="nav-link rail-action" data-deck-mode="dashboard" aria-label="Dashboard" data-tooltip="Dashboard" aria-controls="deck-view" aria-pressed="true"><svg aria-hidden="true"><use href="#i-usage"/></svg><span class="nav-text">Dashboard</span></button>
     <button type="button" class="nav-link rail-action" data-deck-mode="simple" aria-label="Launcher" data-tooltip="Launcher" aria-controls="deck-view" aria-pressed="false"><svg aria-hidden="true"><use href="#i-command"/></svg><span class="nav-text">Launcher</span></button>
@@ -220,6 +221,25 @@ SOFTWARE.
       <p class="deck-launcher-note" id="deck-launch-unavailable" hidden>App shortcuts are available when Your Turn runs on macOS.</p>
       <p class="deck-launch-status" id="deck-launch-status" role="status" aria-live="polite" aria-atomic="true"></p>
     </section>
+  </div>
+
+  <div id="board-view" data-history-days="{{HISTORY_DAYS}}" hidden>
+    <header class="board-head">
+      <h1>Board</h1>
+      <div class="board-controls">
+        <div class="filters" id="board-scopes" role="group" aria-label="Board scope">
+          <button type="button" class="chip" data-board-scope="active" aria-pressed="true">Active runs <span class="board-scope-count"></span></button>
+          <button type="button" class="chip" data-board-scope="all" aria-pressed="false">All runs <span class="board-scope-count"></span></button>
+          <button type="button" class="chip" data-board-scope="standalone" aria-pressed="false">Standalone <span class="board-scope-count"></span></button>
+        </div>
+        <span class="select-field board-project-wrap" id="board-project-wrap" hidden><select id="board-project" aria-label="Filter by project"></select><svg class="select-chevron" aria-hidden="true"><use href="#i-chevron"/></svg></span>
+        <div class="board-search"><label class="sr-only" for="board-search">Search runs and chats</label><input id="board-search" type="search" placeholder="Search runs…" autocomplete="off" aria-controls="board-content"></div>
+      </div>
+    </header>
+    <p class="empty card" id="board-loading" role="status">Loading chats…</p>
+    <p class="empty card" id="board-unreachable" role="status" hidden>Can't reach the local Your Turn server, so no runs are shown. Retrying on its own; if it stopped, start it again with <code>your-turn serve</code> (or <code>make up</code> in a clone).</p>
+    <div class="empty card board-empty" id="board-empty" role="status" hidden></div>
+    <div id="board-content"></div>
   </div>
 
   <div id="thread-view" hidden>
@@ -371,6 +391,10 @@ SOFTWARE.
     <label class="setting-switch"><input type="checkbox" name="deck-enabled">Show Deck in the sidebar</label>
     <p class="settings-note">A live telemetry view of every chat. Still in beta, so its layout may change.</p>
   </fieldset></form>
+  <form id="board-form" class="notification-setting"><fieldset><legend><span class="setting-title"><svg aria-hidden="true"><use href="#i-fleet"/></svg>Board <span class="beta-tag">Beta</span></span></legend>
+    <label class="setting-switch"><input type="checkbox" name="board-enabled" checked>Show Board in the sidebar</label>
+    <p class="settings-note">Each orchestrated run as a card with its recorded steps. Read-only and still in beta, so its layout may change.</p>
+  </fieldset></form>
 </section>
 <section class="aside-panel" id="help" aria-labelledby="help-title" hidden>
   <header class="aside-heading"><h2 id="help-title" tabindex="-1">Help</h2><button type="button" class="button" data-close-aside>Close</button></header>
@@ -398,6 +422,19 @@ SOFTWARE.
     <p>Swipe horizontally or select a page bar. With the shortcut area focused, use <kbd>←</kbd>/<kbd>→</kbd>, <kbd>Home</kbd> or <kbd>End</kbd>. Empty slots are not active.</p>
     <p>Shortcuts open apps, or run commands in a new Terminal window, on the Mac running Your Turn, including when you use a phone. Your Turn Settings opens here.</p>
     <p>Define all 16 slots in <code>launcher.toml</code> in the server's state directory (default <code>~/.your-turn</code>), then restart Your Turn.</p>
+  </section>
+  <section class="help-workflow" data-help-view="board" aria-labelledby="help-board-title" hidden>
+    <h3 id="help-board-title">Board</h3>
+    <p>Each card is one orchestrated run: the chat that delegated work, with every recorded session under it in session-start order. A <strong>repo match</strong> step was matched from its worker folder, not recorded by the agent. More than three settled steps fold into one line that still counts unchecked edits.</p>
+    <p><strong>Active runs</strong> have something short of settled: a step that needs you, a failed check, work running, a new result, or a finished step its orchestrator has not yet followed up. <strong>All runs</strong> adds settled ones, and <strong>Standalone</strong> lists chats with no delegated work, grouped as in the inbox.</p>
+    <p>The Board is read-only: open a chat to act on it, or dismiss a reminder or result as in the inbox.</p>
+    <dl class="help-shortcuts">
+      <div><dt><svg aria-hidden="true"><use href="#i-search"/></svg>Search runs</dt><dd><kbd>/</kbd></dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#i-arrow-down"/></svg>Next chat</dt><dd><kbd>j</kbd><span>or</span><kbd aria-label="Arrow down">↓</kbd></dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#i-arrow-up"/></svg>Previous chat</dt><dd><kbd>k</kbd><span>or</span><kbd aria-label="Arrow up">↑</kbd></dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#i-bell-off"/></svg>Dismiss focused reminder or result</dt><dd><kbd>e</kbd></dd></div>
+      <div><dt><svg aria-hidden="true"><use href="#i-close"/></svg>Clear search</dt><dd><kbd>Esc</kbd></dd></div>
+    </dl>
   </section>
   <table class="help-statuses">
     <caption>Chat statuses</caption>

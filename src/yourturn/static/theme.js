@@ -13,8 +13,11 @@ try {
   document.documentElement.dataset.deckEnabled = String(localStorage.getItem("your-turn.deck.enabled") !== "false");
   const deckTheme = localStorage.getItem("your-turn.deck.theme");
   document.documentElement.dataset.deckTheme = deckTheme === "warm" ? "warm" : "dark";
+  // Board (beta) shows in the rail unless it was turned off.
+  document.documentElement.dataset.boardEnabled = String(localStorage.getItem("your-turn.board.enabled") !== "false");
 } catch {
   document.documentElement.dataset.deckEnabled = "true";
+  document.documentElement.dataset.boardEnabled = "true";
   document.documentElement.dataset.deckTheme = "dark";
 }
 

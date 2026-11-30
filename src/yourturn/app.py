@@ -152,6 +152,7 @@ def create_app(
                 raise HTTPException(status_code=403)
             request_shutdown()
 
+    @app.get("/board", response_class=HTMLResponse)
     @app.get("/deck", response_class=HTMLResponse)
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:

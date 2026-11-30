@@ -25,6 +25,14 @@ def test_inbox_shows_loading_until_the_first_chat_snapshot(codex_home: Path) -> 
     assert '<p class="empty card" id="inbox-loading" role="status">Loading chats…</p>' in page
 
 
+def test_board_serves_the_app_page_with_its_view_and_rail_entry(codex_home: Path) -> None:
+    response = client(codex_home).get("/board")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
+    assert 'id="board-view"' in response.text and 'id="nav-board"' in response.text
+
+
 def test_launcher_renders_two_pages_and_escapes_configured_names(codex_home: Path, tmp_path: Path) -> None:
     (tmp_path / "launcher.toml").write_text(
         '[[shortcut]]\nslot = 5\nlabel = "Ghostty & Tools"\napp = "Ghostty"\n'

@@ -648,16 +648,65 @@ function planSpineSummary(steps) {
   return { total, finished, percent: total ? Math.round((finished / total) * 100) : 0,
     hasExceptions: steps.some((step) => stepStripState(step) === "failed" || stepStripState(step) === "waiting") };
 }
+
+// The Board's scope, project and search as query parameters, defaults left out so the plain Board is "/board".
+const BOARD_SCOPES = ["active", "all", "standalone"];
+function boardParams({ scope = "active", project = "", query = "" } = {}) {
+  const out = new URLSearchParams();
+  if (scope !== "active") out.set("scope", scope);
+  if (project) out.set("project", project);
+  if (query.trim()) out.set("q", query.trim());
+  return out.toString();
+}
+
+function boardUrl(state) {
+  const query = boardParams(state);
+  return query ? `/board?${query}` : "/board";
+}
+
+// Appended to a chat link (`/?thread=<key>…`) so the chat's Back returns to this Board view.
+function boardReturnQuery(state) {
+  const query = boardParams(state);
+  return `&view=board${query ? `&${query}` : ""}`;
+}
+
+function parseBoardState(search) {
+  const query = search instanceof URLSearchParams ? search : new URLSearchParams(search);
+  const scope = query.get("scope");
+  return { scope: BOARD_SCOPES.includes(scope) ? scope : "active", project: query.get("project") || "", query: query.get("q") || "" };
+}
+
+// Undo restores a dismissed reminder only while it is still the one dismissed: never over a newer reminder the chat
+// raised since, nor over a dismissal another tab changed.
+function canUndoDismissedReminder(currentChat, dismissedAttentionKey, storedDismissedKey) {
+  return Boolean(dismissedAttentionKey) && storedDismissedKey === dismissedAttentionKey
+    && (!currentChat || !currentChat.attention_key || currentChat.attention_key === dismissedAttentionKey);
+}
+
+// Back steps back in history only when the previous page really was this Board view on this site, so a chat link
+// pasted after visiting another site never sends Back there.
+function canBoardHistoryBack(referrer, origin, expectedBoardUrl) {
+  try {
+    const url = new URL(referrer);
+    return url.origin === origin && url.pathname + url.search === expectedBoardUrl;
+  } catch { return false; }
+}
 // End pure triage helpers.
 const params = new URLSearchParams(location.search);
 const threadId = params.get("thread") || "";
 const returnOpenId = params.get("returnOpen") || "";
 const deckView = params.get("view") === "deck" || location.pathname === "/deck";
+const boardView = params.get("view") === "board" || location.pathname === "/board";
+// The Board's live scope, project and search on /board; on a chat opened from it, the view to return to.
+let boardState = parseBoardState(params);
 const statusParam = params.get("status");
 const inboxStatus = Object.hasOwn(INBOX_FILTERS, statusParam) ? statusParam : "";
 const inboxReturn = inboxStatus ? `&status=${inboxStatus}` : "";
+// What a chat link carries so the chat it opens returns to the view it came from (Board or Deck keep their context).
+const threadReturn = () => boardView ? boardReturnQuery(boardState) : deckView ? "&view=deck" : inboxReturn;
 $("nav-inbox").dataset.category = inboxStatus || "all";
-document.body.dataset.view = threadId ? "thread" : deckView ? "deck" : "inbox";
+document.body.dataset.view = threadId ? "thread" : deckView ? "deck" : boardView ? "board" : "inbox";
+// Only Deck's chats take its HUD; the Board shares the Inbox themes.
 if (threadId && deckView) document.body.dataset.origin = "deck";
 if (threadId) $("nav-inbox").removeAttribute("aria-current");
 const wideDetail = matchMedia("(min-width: 1280px)");
@@ -669,6 +718,7 @@ pageFooter.before(footerHome);
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 const WORKING_SPIN_PERIOD_MS = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--motion-status-working"));
 let inboxData = null;
+let boardData = null; // the last authoritative snapshot on /board; never a partial progress list
 const inboxProgressRows = new Map();
 let inboxChildren = new Map(); // orchestrator key -> delegated chats nested under its row, from renderInbox
 let inboxRelations = buildRunTrees([]); // run trees over the full snapshot, whatever the filter shows, from renderInbox
@@ -830,7 +880,12 @@ function setConnection(state, text) {
 // Once data arrives the normal render owns these panels (Deck standby text, Inbox empty state).
 function showUnreachable(offline) {
   if (threadId) return;
-  if (deckView) {
+  if (boardView) {
+    // Once a snapshot arrived the rendered Board stays while Reconnecting; the connection label says the rest.
+    if (boardData) return;
+    $("board-loading").hidden = offline;
+    $("board-unreachable").hidden = !offline;
+  } else if (deckView) {
     if (deckData) return;
     $("deck-empty").hidden = !offline;
     $("deck-empty").dataset.connected = "false";
@@ -861,7 +916,9 @@ function stream(url, setup) {
 function connect(url, event, render) {
   return stream(url, (source) => {
     connected(source, event, render);
-    if (event === "inbox" && !deckView) {
+    if (event === "inbox" && boardView && !threadId) {
+      source.addEventListener("inbox-progress", (message) => renderBoardProgress(JSON.parse(message.data)));
+    } else if (event === "inbox" && !deckView) {
       source.addEventListener("inbox-progress", (message) => renderInboxProgress(JSON.parse(message.data)));
     }
   });
@@ -1401,10 +1458,10 @@ function notifyChanges(chats) {
       notice.onclick = () => {
         window.focus();
         notice.close();
-        if (wideDetail.matches && !threadId) {
+        if (wideDetail.matches && !threadId && !boardView) {
           history.pushState(null, "", inboxUrl(inboxStatus, chatKey(chat)));
           showPanel(chatKey(chat));
-        } else location.assign(`/?thread=${encodeURIComponent(chatKey(chat))}${inboxReturn}`);
+        } else location.assign(`/?thread=${encodeURIComponent(chatKey(chat))}${boardView ? threadReturn() : inboxReturn}`);
       };
     }
   }
@@ -1777,6 +1834,16 @@ $("deck-form").addEventListener("change", (event) => {
     }
   } catch { /* Applied to this page; the choice resets when storage is unavailable. */ }
 });
+// Board (beta): rail entry, on by default, saved per browser and applied without a reload.
+function syncBoardSettings() {
+  $("board-form").elements["board-enabled"].checked = document.documentElement.dataset.boardEnabled === "true";
+}
+syncBoardSettings();
+$("board-form").addEventListener("change", (event) => {
+  if (event.target.name !== "board-enabled") return;
+  document.documentElement.dataset.boardEnabled = String(event.target.checked);
+  try { localStorage.setItem("your-turn.board.enabled", String(event.target.checked)); } catch { /* Applied to this page only. */ }
+});
 $("settings-notify").addEventListener("change", async () => {
   if (!notifySupported || Notification.permission === "denied") return;
   if (notifyOn()) {
@@ -1882,7 +1949,8 @@ document.addEventListener("keydown", (event) => {
 });
 // Settings and Help dock beside the rail without a backdrop; on phones the panel covers the page instead.
 function syncContextHelp() {
-  const view = document.body.dataset.view === "deck" ? $("deck-view").dataset.mode === "simple" ? "launcher" : "dashboard" : "inbox";
+  const page = document.body.dataset.view;
+  const view = page === "deck" ? $("deck-view").dataset.mode === "simple" ? "launcher" : "dashboard" : page === "board" ? "board" : "inbox";
   for (const section of document.querySelectorAll("[data-help-view]")) section.hidden = section.dataset.helpView !== view;
 }
 function showAside(name, restoreFocus = true) {
@@ -1927,6 +1995,7 @@ function renderShared() {
   if (threadData) renderThread(threadData);
   if (inboxData) renderInbox(inboxData);
   if (deckData) renderDeck(deckData);
+  if (boardData) renderBoard(boardData);
   if (attentionData) { syncNavigation(attentionData); setFavicon(attentionData.some(needsAttention)); }
 }
 
@@ -2398,7 +2467,7 @@ function chatRelations() {
 function subtaskRow({ chat, kind, checkState, parent, depth, inferred, ordinal }) {
   const state = attentionState(chat);
   const link = el("a", "list-row subtask");
-  link.href = `/?thread=${encodeURIComponent(chatKey(chat))}${inboxReturn}`;
+  link.href = `/?thread=${encodeURIComponent(chatKey(chat))}${threadReturn()}`;
   link.dataset.kind = kind;
   link.dataset.status = state;
   const settled = kind === "done" && checkState !== "unchecked" && checkState !== "failed";
@@ -2417,8 +2486,16 @@ function subtaskRow({ chat, kind, checkState, parent, depth, inferred, ordinal }
   const pill = HARNESS_LABEL[chat.harness] && chat.harness !== parent?.harness ? [harnessPill(chat.harness, HARNESS_LABEL[chat.harness])] : [];
   // A failed check is always tagged, so the state line drops its duplicate label; an unchecked one is shown unless its
   // orchestrator verified it, the step is still running, or a Run step already says the check is to do, as on the inbox row.
-  const status = el("span", "subtask-state", [kind === "failed" ? "" : SUBTASK_LABEL[kind], subtaskMetrics([chat]), when]
+  const status = el("span", "subtask-state", [kind === "failed" ? "" : SUBTASK_LABEL[kind], subtaskMetrics([chat])]
     .filter(Boolean).join(" · "));
+  // The age sits in its own node so the 30-second ticker keeps it current while nothing is written.
+  if (when) {
+    const since = kind === "working" ? chat.working_since : chat.updated_at;
+    const age = el("span", "", kind === "quiet" ? ago(chat.updated_at) : when);
+    age.dataset.ago = since;
+    if (kind === "working") age.dataset.short = "";
+    status.append(status.textContent ? " · " : "", kind === "quiet" ? "last activity " : "", age);
+  }
   const check = checkState === "failed" || !(kind === "working" || (checkState === "unchecked" && chat.next_kind === "run"))
     ? checkTag(checkState, chat.check_reason) : null;
   // The ordinal is the session-start position, so a step with no recorded start has none.
@@ -2434,7 +2511,7 @@ function subtaskRow({ chat, kind, checkState, parent, depth, inferred, ordinal }
   link.title = [chatName(chat), summary].filter(Boolean).join("\n");
   // Beside the inbox, a subtask opens in the same pane, like a row click.
   link.addEventListener("click", (event) => {
-    if (threadId || !wideDetail.matches || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+    if (threadId || boardView || !wideDetail.matches || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
     showPanel(chatKey(chat));
   });
@@ -2472,7 +2549,7 @@ function renderSubtasks(thread) {
   parentLine.hidden = !parent;
   if (!parent) return;
   const link = el("a", "", chatName(parent));
-  link.href = `/?thread=${encodeURIComponent(chatKey(parent))}${inboxReturn}`;
+  link.href = `/?thread=${encodeURIComponent(chatKey(parent))}${threadReturn()}`;
   link.addEventListener("click", (event) => {
     if (threadId || !wideDetail.matches || event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
     event.preventDefault();
@@ -4087,7 +4164,438 @@ function liveDeck(chats) {
   renderDeck(chats);
 }
 
-if (!threadId && !deckView) {
+// Board: one card per orchestrated run with its recorded steps as a compact Plan Spine. Read-only: a card only opens
+// chats or dismisses a reminder or result through the shared state, as the inbox does.
+const boardOpen = new Set(); // run keys whose settled steps are unfolded, and "standalone:earlier"
+let boardFocusedKey = "";
+let boardRestored = false;
+let boardProjectNames = "";
+let boardEmptyReason = "";
+let boardNewKeys = ""; // the unseen results the Board last drew, so the ticker can redraw once one passes 24 hours
+
+function boardLinks() {
+  return [...$("board-content").querySelectorAll("a[data-board-key]")].filter((link) => link.getClientRects().length);
+}
+
+// Focus the first of `keys` still shown, else the selected scope chip.
+function focusBoard(...keys) {
+  const links = boardLinks();
+  const target = keys.map((key) => key && links.find((link) => link.dataset.boardKey === key)).find(Boolean)
+    || document.querySelector('#board-scopes .chip[aria-pressed="true"]');
+  target?.focus({ preventScroll: true });
+}
+
+// Back returns to the same Board view: its unfolded runs, scroll and focus are kept per view for this tab.
+function boardSessionKey() {
+  return `your-turn.board.state:${boardUrl(boardState)}`;
+}
+
+function saveBoardSession() {
+  const state = { openDisclosures: [...boardOpen], focusedKey: boardFocusedKey, scrollY };
+  try { sessionStorage.setItem(boardSessionKey(), JSON.stringify(state)); } catch { /* Back starts at the top. */ }
+}
+
+function readBoardSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(boardSessionKey()) || "null");
+    return saved && typeof saved === "object" ? saved : null;
+  } catch { return null; }
+}
+
+function setBoardState(change) {
+  boardState = { ...boardState, ...change };
+  history.replaceState(null, "", boardUrl(boardState));
+  rememberPage();
+  if (boardData) renderBoard(boardData);
+}
+
+// Progress only says how far loading is: a partial list would show runs with steps still missing and false empties.
+function renderBoardProgress({ scanned, total }) {
+  if (boardData) return;
+  $("board-unreachable").hidden = true;
+  $("board-loading").hidden = false;
+  $("board-loading").textContent = `Loading chats… ${scanned} of ${total}`;
+}
+
+function liveBoard(chats) {
+  const saved = boardRestored ? null : readBoardSession();
+  for (const key of Array.isArray(saved?.openDisclosures) ? saved.openDisclosures : []) boardOpen.add(String(key));
+  boardData = chats;
+  $("board-loading").hidden = true;
+  $("board-unreachable").hidden = true;
+  stateSync.retain(chats.map(chatKey));
+  migrateLocalMarks(chats);
+  notifyChanges(chats);
+  renderBoard(chats);
+  // Restored once per page load, so later live updates never pull scroll or focus back.
+  if (boardRestored) return;
+  boardRestored = true;
+  if (Number.isFinite(saved?.scrollY)) scrollTo(0, saved.scrollY);
+  if (saved?.focusedKey && (!document.activeElement || document.activeElement === document.body)) focusBoard(saved.focusedKey);
+}
+
+function syncBoardProjects(projects) {
+  const select = $("board-project");
+  // A saved project filter stays selectable even when this snapshot has no chat in it, so it never resets by surprise.
+  const names = boardState.project && !projects.includes(boardState.project) ? [...projects, boardState.project] : projects;
+  $("board-project-wrap").hidden = projects.length <= 1 && !boardState.project;
+  if (boardProjectNames !== JSON.stringify(names)) {
+    boardProjectNames = JSON.stringify(names);
+    select.replaceChildren(new Option("All projects", ""), ...names.map((name) => new Option(name, name)));
+  }
+  select.value = boardState.project;
+}
+
+function boardScopeButton(label, scope) {
+  const button = el("button", "button", label);
+  button.type = "button";
+  button.addEventListener("click", () => { setBoardState({ scope }); focusBoard(); });
+  return button;
+}
+
+// Each empty reason says honestly why nothing shows and offers the way out; rebuilt only when the reason changes.
+function renderBoardEmpty(reason) {
+  $("board-empty").hidden = !reason;
+  if (reason === boardEmptyReason) return;
+  boardEmptyReason = reason;
+  if (!reason) return;
+  const actions = el("div", "board-empty-actions");
+  if (reason === "no_runs") {
+    const inbox = el("a", "button", "Open Inbox");
+    inbox.href = "/";
+    actions.append(boardScopeButton("View standalone", "standalone"), inbox);
+  } else if (reason === "no_active_runs") {
+    actions.append(boardScopeButton("Show all runs", "all"), boardScopeButton("View standalone", "standalone"));
+  } else if (reason === "no_standalone") {
+    actions.append(boardScopeButton("Show all runs", "all"));
+  } else {
+    const clear = el("button", "button", "Clear filter");
+    clear.type = "button";
+    clear.addEventListener("click", () => { $("board-search").value = ""; setBoardState({ project: "", query: "" }); focusBoard(); });
+    actions.append(clear);
+  }
+  const copy = { no_runs: `No orchestrated runs in the last ${$("board-view").dataset.historyDays} days.`,
+    no_active_runs: "No active runs right now.", no_matches: "No runs or chats match this filter.",
+    no_standalone: "No standalone chats right now." }[reason];
+  $("board-empty").replaceChildren(el("p", "", copy), actions);
+}
+
+// A sibling of the link it belongs to, never inside it: a link cannot contain a button.
+function boardDismissButton(chat) {
+  const dismissal = inboxDismissal(chat);
+  if (!dismissal) return null;
+  const what = dismissal === "reminder" ? "reminder" : "result";
+  const button = el("button", "icon-button run-card-dismiss");
+  button.type = "button";
+  button.dataset.boardKey = chatKey(chat);
+  button.setAttribute("aria-label", `Dismiss ${what}: ${chatName(chat)}`);
+  button.title = `Dismiss ${what} (e)`;
+  button.append(icon("i-bell-off"));
+  button.addEventListener("click", () => dismissFromBoard(chat, dismissal));
+  return button;
+}
+
+function boardSteps(steps) {
+  const list = el("ol", "plan-spine run-card-steps");
+  list.append(...steps.map((step) => {
+    const item = subtaskRow(step);
+    item.className = "run-card-step";
+    item.firstChild.dataset.boardKey = step.key;
+    const dismiss = boardDismissButton(step.chat);
+    if (dismiss) item.append(dismiss);
+    return item;
+  }));
+  return list;
+}
+
+// Settled steps fold into one native disclosure whose summary still counts unchecked edits inside it.
+function boardSettled(runKey, steps, uncheckedCount) {
+  const details = el("details", "disclosure-row run-card-settled");
+  details.dataset.runDisclosure = runKey;
+  details.open = boardOpen.has(runKey);
+  const summary = el("summary");
+  const lead = icon(STATUS.done.icon);
+  lead.classList.add("row-icon");
+  const chevron = icon("i-chevron");
+  chevron.classList.add("disclosure-chevron");
+  if (uncheckedCount) summary.dataset.tone = "warning";
+  summary.append(lead, el("span", "row-label", `${steps.length} settled`), el("span", "row-value", uncheckedCount ? `${uncheckedCount} unchecked` : ""), chevron);
+  details.append(summary, boardSteps(steps));
+  details.addEventListener("toggle", () => { if (details.open) boardOpen.add(runKey); else boardOpen.delete(runKey); });
+  return details;
+}
+
+function renderRunCard(run, tree, matchedKeys) {
+  const { root, key } = run;
+  const href = `/?thread=${encodeURIComponent(key)}${threadReturn()}`;
+  const card = el("article", "card run-card");
+  card.dataset.runKey = key;
+  const state = attentionState(root);
+  const status = STATUS[state] || STATUS.idle;
+  const head = el("header", "run-card-head");
+  head.dataset.status = state;
+  head.dataset.unread = String(isNewResult(root));
+  const glyph = el("span", "glyph");
+  glyph.append(icon(status.icon));
+  if (state === "working") syncSpin(glyph.querySelector("use"));
+  const heading = el("h2");
+  const title = el("a", "run-card-title");
+  title.href = href;
+  title.dataset.boardKey = key;
+  title.append(el("span", "sr-only", `${status.label}: `), chatName(root));
+  heading.append(title);
+  // Each step's parent is its own orchestrator in the run, whose check can clear an unchecked step.
+  let ordinal = 0;
+  const steps = run.descendants.map(({ chat, key: each, depth, inferred }) => {
+    const parent = tree.parents.get(each) || root;
+    return { chat, key: each, parent, depth, inferred, ordinal: chat.started_at ? ++ordinal : 0,
+      ...boardStepMeta(chat, parent, { needsAttention, isNewResult }) };
+  });
+  const meta = el("p", "run-card-meta");
+  if (HARNESS_LABEL[root.harness]) meta.append(harnessPill(root.harness, HARNESS_LABEL[root.harness]));
+  meta.append(el("span", "run-card-project", projectName(root)));
+  const rollup = planSpineRollup(steps);
+  const roll = el("span", "tag tag--subtasks", rollup.text);
+  if (rollup.tone) roll.dataset.tone = rollup.tone;
+  roll.title = `Recorded sessions: ${rollup.text}`;
+  meta.append(roll);
+  const latest = run.allChats.reduce((max, chat) => compareTimes(chat.updated_at || "", max) > 0 ? chat.updated_at : max, "");
+  if (latest) {
+    const age = el("span", "run-card-age", ago(latest, ""));
+    age.dataset.ago = latest;
+    age.dataset.short = "";
+    age.title = `Last activity ${new Date(latest).toLocaleString()}`;
+    meta.append(age);
+  }
+  head.append(glyph, heading, meta);
+  card.append(head);
+  // The orchestrator's own request or failed check, in its recorded words.
+  const rootDismiss = boardDismissButton(root);
+  if (needsAttention(root) || root.check_state === "failed") {
+    const inset = el("div", "run-card-attention");
+    const text = el("p");
+    if (needsAttention(root)) text.append(el("span", "tag tag--waiting", root.question ? "Answer" : NEXT_LABEL[root.next_kind] || STATUS.waiting.label), " ");
+    if (root.check_state === "failed") text.append(checkTag("failed", root.check_reason), " ");
+    text.append(root.question || root.next_text || root.outcome || "");
+    inset.append(text);
+    if (rootDismiss) inset.append(rootDismiss);
+    card.append(inset);
+  } else if (rootDismiss) {
+    // An unseen result on the orchestrator: Dismiss beside the title, a sibling of its link.
+    head.append(rootDismiss);
+  }
+  const spine = el("div", "run-card-spine");
+  const { visible, folded, uncheckedCount } = foldSettledSteps(steps, matchedKeys);
+  if (folded.length) spine.append(boardSettled(key, folded, uncheckedCount));
+  if (visible.length) spine.append(boardSteps(visible));
+  card.append(spine);
+  const footer = el("footer", "run-card-footer");
+  footer.append(el("span", "", subtaskMetrics(steps.map(({ chat }) => chat))
+    || `${steps.length} recorded ${steps.length === 1 ? "session" : "sessions"}`));
+  const open = el("a", "run-card-open", "Open chat");
+  open.href = href;
+  open.setAttribute("aria-label", `Open chat: ${chatName(root)}`);
+  footer.append(open);
+  card.append(footer);
+  return card;
+}
+
+// Standalone chats read as in the inbox (Needs you, Working with quiet first, New results, folded Earlier), but each
+// row returns to the Board and dismisses through it.
+function boardStandaloneRow(chat) {
+  const item = renderRow(chat);
+  const link = item.querySelector(".row");
+  link.href = `/?thread=${encodeURIComponent(chatKey(chat))}${threadReturn()}`;
+  link.dataset.boardKey = chatKey(chat);
+  item.querySelector(".row-dismiss")?.remove();
+  const dismiss = boardDismissButton(chat);
+  if (dismiss) item.append(dismiss);
+  return item;
+}
+
+function renderBoardStandalone(chats) {
+  const groups = groupChats(chats);
+  const wrap = el("div", "sections");
+  for (const { key, label } of SECTIONS) {
+    const list = groups.get(key);
+    if (!list.length) continue;
+    const group = el("section", "group");
+    group.dataset.section = key;
+    const title = el("h2", "group-title");
+    title.id = `board-section-${key}`;
+    group.setAttribute("aria-labelledby", title.id);
+    const content = [tone(SECTION_ICONS[key], key === "earlier" ? "muted" : key), el("span", "section-label", label),
+      el("span", "section-count", String(list.length))];
+    const open = key !== "earlier" || boardOpen.has("standalone:earlier");
+    if (key === "earlier") {
+      const toggle = el("button", "section-toggle");
+      toggle.type = "button";
+      toggle.id = "board-toggle-earlier";
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.setAttribute("aria-controls", "board-list-earlier");
+      const chevron = icon("i-chevron");
+      chevron.classList.add("disclosure-chevron");
+      toggle.append(...content, chevron);
+      toggle.addEventListener("click", () => {
+        if (open) boardOpen.delete("standalone:earlier");
+        else boardOpen.add("standalone:earlier");
+        renderBoard(boardData);
+        $("board-toggle-earlier")?.focus({ preventScroll: true });
+      });
+      title.append(toggle);
+    } else title.append(...content);
+    group.append(title);
+    if (open) {
+      // ponytail: every row renders on each update; page Earlier like the inbox if long histories get slow.
+      const rows = el("ol", "list");
+      rows.id = `board-list-${key}`;
+      rows.append(...list.map(boardStandaloneRow));
+      group.append(rows);
+    }
+    wrap.append(group);
+  }
+  return wrap;
+}
+
+function renderBoard(chats) {
+  boardData = chats;
+  // A live update rebuilds the cards, so the focused control is found again by its key: a link, Dismiss button,
+  // disclosure, a card's Open chat, or the Standalone Earlier toggle.
+  const active = document.activeElement;
+  const inBoard = $("board-content").contains(active);
+  const focusKey = inBoard ? active.dataset.boardKey || "" : "";
+  const focusTag = inBoard ? active.tagName : "";
+  const focusRunKey = inBoard ? active.closest("[data-run-key]")?.dataset.runKey || "" : "";
+  const focusOpen = inBoard && active.classList.contains("run-card-open");
+  const focusEarlier = inBoard && active.id === "board-toggle-earlier";
+  const focusDisclosure = inBoard ? active.closest("[data-run-disclosure]")?.dataset.runDisclosure : "";
+  boardNewKeys = chats.filter(isNewResult).map(chatKey).join("\n");
+  const tree = buildRunTrees(chats);
+  syncBoardProjects([...new Set(chats.map((chat) => chat.project).filter(Boolean))].sort());
+  const filtered = filterBoardTree(tree, boardState, { needsAttention, isNewResult });
+  for (const chip of document.querySelectorAll("#board-scopes .chip")) {
+    chip.setAttribute("aria-pressed", String(chip.dataset.boardScope === boardState.scope));
+    chip.querySelector(".board-scope-count").textContent = String(filtered.counts[chip.dataset.boardScope]);
+  }
+  renderBoardEmpty(filtered.emptyReason);
+  $("board-content").hidden = Boolean(filtered.emptyReason);
+  if (filtered.emptyReason) $("board-content").replaceChildren();
+  else if (boardState.scope === "standalone") $("board-content").replaceChildren(renderBoardStandalone(filtered.standalone));
+  else {
+    const grid = el("div", "board-grid");
+    grid.append(...filtered.runs.map((run) => renderRunCard(run, tree, filtered.matchedKeys)));
+    $("board-content").replaceChildren(grid);
+  }
+  const card = focusRunKey && [...$("board-content").querySelectorAll("[data-run-key]")].find((node) => node.dataset.runKey === focusRunKey);
+  if (focusOpen) card ? card.querySelector(".run-card-open").focus({ preventScroll: true }) : focusBoard();
+  else if (focusEarlier) $("board-toggle-earlier")?.focus({ preventScroll: true });
+  else if (focusKey) {
+    const same = [...$("board-content").querySelectorAll(`${focusTag}[data-board-key]`)].find((node) => node.dataset.boardKey === focusKey);
+    // A Dismiss that vanished (dismissed in another tab) hands focus to its chat, else its card, else the scope.
+    if (same) same.focus({ preventScroll: true });
+    else focusBoard(focusKey, "", focusRunKey);
+  } else if (focusDisclosure) [...$("board-content").querySelectorAll("[data-run-disclosure]")].find((node) => node.dataset.runDisclosure === focusDisclosure)?.querySelector("summary").focus({ preventScroll: true });
+  const needs = chats.filter(needsAttention).length;
+  document.title = needs ? `(${needs}) Board · Your Turn` : "Board · Your Turn";
+  setFavicon(needs > 0);
+}
+
+// Dismiss through the shared state, as the inbox does. Undo restores a reminder only while it is still the one
+// dismissed, so it never hides a newer request or overrides another tab.
+function dismissFromBoard(chat, dismissal = inboxDismissal(chat)) {
+  const key = chatKey(chat);
+  const links = boardLinks();
+  const next = focusAfterRemoval([...new Set(links.map((link) => link.dataset.boardKey))], key);
+  const runKey = links.find((link) => link.dataset.boardKey === key)?.closest("[data-run-key]")?.dataset.runKey || "";
+  // A step stays on its card after a dismissal, so focus stays on it; a chat that leaves the view hands focus on.
+  const refocus = () => focusBoard(key, next, runKey);
+  if (dismissal === "reminder") saveShared({ dismissed: { [key]: chat.attention_key } });
+  else {
+    saveShared({ seen: { [key]: chat.turn_ended_at } });
+    hideUndo();
+  }
+  transition(renderShared).then(refocus);
+  const toast = el("div", "undo-toast-body");
+  if (dismissal !== "reminder") {
+    toast.append(el("span", "", `Result dismissed: ${chatName(chat)}`));
+    $("undo-toast").replaceChildren(toast);
+    restartUndoTimer();
+    return;
+  }
+  const dismissedKey = chat.attention_key;
+  const undo = el("button", "button", "Undo");
+  undo.type = "button";
+  undo.addEventListener("click", () => {
+    hideUndo();
+    // Merge what other tabs saved first, so a newer dismissal there is what the check compares against.
+    stateSync.readBackup();
+    const current = boardData?.find((each) => chatKey(each) === key);
+    if (!canUndoDismissedReminder(current, dismissedKey, shared.dismissed[key])) {
+      const note = el("div", "undo-toast-body");
+      note.append(el("span", "", `Not restored: the reminder changed since. ${chatName(chat)}`));
+      $("undo-toast").replaceChildren(note);
+      restartUndoTimer();
+      focusBoard(key);
+      return;
+    }
+    saveShared({ dismissed: { [key]: null } });
+    transition(renderShared).then(() => focusBoard(key));
+  });
+  toast.append(el("span", "", `Reminder dismissed: ${chatName(chat)}`), undo);
+  $("undo-toast").replaceChildren(toast);
+  restartUndoTimer();
+}
+
+if (boardView && !threadId) {
+  const search = $("board-search");
+  search.value = boardState.query;
+  for (const chip of document.querySelectorAll("#board-scopes .chip")) chip.setAttribute("aria-pressed", String(chip.dataset.boardScope === boardState.scope));
+  $("board-scopes").addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-board-scope]");
+    if (chip && chip.dataset.boardScope !== boardState.scope) setBoardState({ scope: chip.dataset.boardScope });
+  });
+  $("board-project").addEventListener("change", (event) => setBoardState({ project: event.target.value }));
+  search.addEventListener("input", () => setBoardState({ query: search.value }));
+  search.addEventListener("keydown", (event) => {
+    // Escape belongs to an open dialog, navigation drawer or phone overlay panel first.
+    if (event.key !== "Escape" || document.querySelector("dialog[open]") || document.body.dataset.navigation === "open"
+        || (document.body.dataset.aside && drawer.matches)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (search.value) { search.value = ""; setBoardState({ query: "" }); } else search.blur();
+  });
+  $("board-content").addEventListener("focusin", (event) => {
+    boardFocusedKey = event.target.closest("[data-board-key]")?.dataset.boardKey || event.target.closest("[data-run-key]")?.dataset.runKey || "";
+  });
+  addEventListener("pagehide", saveBoardSession);
+  document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || document.body.dataset.navigation === "open" ||
+        shortcutBlocked(event.target, Boolean(document.querySelector("dialog[open]") || document.body.dataset.aside))) return;
+    if (event.key === "/") { event.preventDefault(); search.focus(); return; }
+    if (event.key === "Escape") {
+      if (search.value) { event.preventDefault(); search.value = ""; setBoardState({ query: "" }); }
+      return;
+    }
+    // Shift stays free for "/" on layouts that need it; the queue keys and Dismiss ignore Shift chords.
+    if (event.shiftKey) return;
+    if (event.key === "e") {
+      const key = document.activeElement.closest?.("#board-content [data-board-key]")?.dataset.boardKey;
+      const chat = key && boardData?.find((each) => chatKey(each) === key);
+      if (!chat || !inboxDismissal(chat)) return;
+      event.preventDefault();
+      dismissFromBoard(chat, inboxDismissal(chat));
+      return;
+    }
+    const direction = ["j", "ArrowDown"].includes(event.key) ? 1 : ["k", "ArrowUp"].includes(event.key) ? -1 : 0;
+    if (!direction) return;
+    const links = boardLinks();
+    const key = queueTarget(links.map((link) => link.dataset.boardKey), document.activeElement.dataset?.boardKey, direction);
+    const link = links.find((each) => each.dataset.boardKey === key);
+    if (link) { event.preventDefault(); link.focus(); link.scrollIntoView({ block: "nearest" }); }
+  });
+}
+
+if (!threadId && !deckView && !boardView) {
   const headerToggle = $("header-toggle");
   headerToggle.hidden = false;
   function syncHeaderToggle() {
@@ -4277,10 +4785,10 @@ if (!threadId && !deckView) {
   });
 }
 
-for (const chip of document.querySelectorAll(".chip")) {
+for (const chip of document.querySelectorAll("#activity-wrap .chip")) {
   chip.addEventListener("click", () => {
     filter = chip.dataset.filter;
-    for (const other of document.querySelectorAll(".chip")) other.setAttribute("aria-pressed", String(other === chip));
+    for (const other of document.querySelectorAll("#activity-wrap .chip")) other.setAttribute("aria-pressed", String(other === chip));
     if (threadData) renderTimeline(threadData);
   });
 }
@@ -4289,7 +4797,7 @@ for (const chip of document.querySelectorAll(".chip")) {
 let attentionData = null;
 setInterval(() => {
   stateSync.flush();
-  const chats = inboxData || attentionData || deckData;
+  const chats = inboxData || attentionData || deckData || boardData;
   if (chats) notifyChanges(chats);
   if (document.hidden) return;
   // Passing the stall threshold writes nothing, so redraw once to offer Dismiss on a now-stuck chat.
@@ -4297,6 +4805,8 @@ setInterval(() => {
     const age = Date.now() - Date.parse(chat.updated_at);
     return chat.quiet && age > DECK_STALL_MS && age <= DECK_STALL_MS + 30_000;
   })) renderDeck(deckData);
+  // A result passing the 24-hour mark writes nothing either: redraw so it leaves New results and loses its Dismiss.
+  if (boardView && !threadId && boardData && boardData.filter(isNewResult).map(chatKey).join("\n") !== boardNewKeys) renderBoard(boardData);
   for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(node.dataset.ago, "short" in node.dataset ? "" : " ago");
   for (const node of document.querySelectorAll("[data-quiet-at]")) node.textContent = `Quiet ${ago(node.dataset.quietAt).replace(/ ago$/, "")}`;
   for (const node of document.querySelectorAll("[data-working-since]")) node.textContent = `${STATUS.working.label} ${workingFor(node.dataset.workingSince)}`;
@@ -4314,12 +4824,15 @@ setInterval(() => {
 // page the back link names, instead of loading it again as a new entry.
 const previousView = (() => { try { return sessionStorage.getItem("your-turn.view") || ""; } catch { return ""; } })();
 function rememberPage() {
-  try { sessionStorage.setItem("your-turn.view", `${document.body.dataset.view}:${threadId || deckView ? "" : inboxStatus}`); } catch { /* Back loads the page. */ }
+  const page = boardView && !threadId ? `board:${boardUrl(boardState)}` : `${document.body.dataset.view}:${threadId || deckView ? "" : inboxStatus}`;
+  try { sessionStorage.setItem("your-turn.view", page); } catch { /* Back loads the page. */ }
 }
 rememberPage();
 
 function goBack() {
-  if (history.length > 1 && previousView === (deckView ? "deck:" : `inbox:${inboxStatus}`) && !returnOpenId) history.back();
+  const origin = boardView ? `board:${boardUrl(boardState)}` : deckView ? "deck:" : `inbox:${inboxStatus}`;
+  const sameBoard = !boardView || canBoardHistoryBack(document.referrer, location.origin, boardUrl(boardState));
+  if (history.length > 1 && previousView === origin && !returnOpenId && sameBoard) history.back();
   else location.assign($("back").href);
 }
 
@@ -4357,6 +4870,7 @@ if (threadId) {
   $("back").href = inboxUrl(inboxStatus, returnOpenId);
   $("back-label").textContent = inboxStatus ? INBOX_FILTERS[inboxStatus].label : "Inbox";
   if (deckView) { $("back").href = "/deck"; $("back-label").textContent = "Deck"; }
+  if (boardView) { $("back").href = boardUrl(parseBoardState(location.search)); $("back-label").textContent = "Board"; }
   $("inbox-title").hidden = true;
   $("thread-heading").hidden = false;
   document.addEventListener("keydown", (event) => {
@@ -4392,6 +4906,13 @@ if (threadId) {
   $("nav-deck").dataset.tooltip = "Turn off deck";
   $("nav-deck").setAttribute("aria-label", "Turn off deck");
   connect("/api/stream", "inbox", liveDeck);
+} else if (boardView) {
+  $("board-view").hidden = false;
+  $("nav-inbox").removeAttribute("aria-current");
+  $("nav-board").setAttribute("aria-current", "page");
+  // The Board restores its own scroll once its first snapshot has rendered (see restoreBoardSession).
+  history.scrollRestoration = "manual";
+  connect("/api/stream", "inbox", liveBoard);
 } else {
   $("inbox-view").hidden = false;
   $("panel-head").hidden = false;
