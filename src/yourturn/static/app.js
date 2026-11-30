@@ -523,7 +523,8 @@ function boardStepKind(chat, ctx = {}) {
   if (chat.check_state === "failed") return "failed";
   if (chat.status === "interrupted") return "stopped";
   if (chat.status === "working") return chat.quiet ? "quiet" : "working";
-  if (isNewResult(chat)) return "new";
+  if (chat.needs_you && !chat.superseded) return "dismissed";
+  if (isNewResult(chat) && !chat.superseded) return "new";
   return chat.status === "done" ? "done" : "unknown";
 }
 
@@ -541,7 +542,7 @@ function boardRunUrgency(run, ctx = {}) {
   if (chats.some((chat) => chat.check_state === "failed" || needsAttention(chat))) return 0;
   if (chats.some((chat) => chat.status === "working" && chat.quiet)) return 1;
   if (chats.some((chat) => chat.status === "working")) return 2;
-  if (chats.some((chat) => isNewResult(chat)) || run.descendants.some(({ chat }) => chat.status === "done" && !chat.superseded)) return 3;
+  if (isNewResult(run.root) || run.descendants.some(({ chat }) => !chat.superseded && (isNewResult(chat) || chat.status === "done"))) return 3;
   return 4;
 }
 
@@ -976,7 +977,7 @@ function workingFor(since) {
 
 function isNewResult(chat) {
   const ended = new Date(chat.turn_ended_at).getTime();
-  return !hasAttention(chat) && hasResult(chat) && Date.now() - ended < NEW_WINDOW_MS && chat.turn_ended_at > seen.get(chatKey(chat));
+  return !chat.superseded && !hasAttention(chat) && hasResult(chat) && Date.now() - ended < NEW_WINDOW_MS && chat.turn_ended_at > seen.get(chatKey(chat));
 }
 
 function sectionOf(chat) {
@@ -2455,7 +2456,7 @@ function subtaskKind(chat) {
 }
 
 const SUBTASK_LABEL = { waiting: "Needs you", failed: "Check failed", stopped: "Stopped", quiet: "Quiet", working: "Working",
-  done: "Done", new: "New result", unknown: "Status unknown" };
+  dismissed: "Reminder dismissed", done: "Done", new: "New result", unknown: "Status unknown" };
 
 // Run trees over every chat this page knows: the inbox beside a panel, or the attention stream on a full chat page.
 function chatRelations() {
@@ -2499,10 +2500,12 @@ function subtaskRow({ chat, kind, checkState, parent, depth, inferred, ordinal }
   const check = checkState === "failed" || !(kind === "working" || (checkState === "unchecked" && chat.next_kind === "run"))
     ? checkTag(checkState, chat.check_reason) : null;
   // The ordinal is the session-start position, so a step with no recorded start has none.
-  const step = ordinal ? [el("span", "subtask-step", String(ordinal))] : [];
+  const name = el("span", "subtask-name");
+  if (ordinal) name.append(el("span", "subtask-step", String(ordinal)));
+  name.append(title);
   const match = inferred ? [el("span", "tag tag--idle", "repo match")] : [];
   if (match.length) match[0].title = `Matched from the ${workerFolder(chat)} folder (no explicit parent_id recorded)`;
-  head.append(...step, title, ...pill, ...match, ...(check ? [check] : []), status);
+  head.append(name, ...pill, ...match, ...(check ? [check] : []), status);
   // A sparse step still explains itself with the same honest notes the inbox row uses.
   const summary = chatSummary(chat) || (kind === "quiet" ? quietHint(chat) : kind === "unknown" ? unknownNote(chat)
     : kind === "working" && liveUnverified(chat) ? unverifiedNote(chat) : checkState === "failed" ? "The last recorded check failed"
@@ -4166,11 +4169,13 @@ function liveDeck(chats) {
 
 // Board: one card per orchestrated run with its recorded steps as a compact Plan Spine. Read-only: a card only opens
 // chats or dismisses a reminder or result through the shared state, as the inbox does.
-const boardOpen = new Set(); // run keys whose settled steps are unfolded, and "standalone:earlier"
+const boardOpen = new Set(); // run keys whose settled steps are unfolded, and Standalone section keys
+const boardClosed = new Set(); // Standalone non-earlier sections explicitly folded by the user
+const boardVisibleRows = new Map(); // Standalone section pagination limits
 let boardFocusedKey = "";
 let boardRestored = false;
 let boardProjectNames = "";
-let boardEmptyReason = "";
+let boardEmptyKey = "";
 let boardNewKeys = ""; // the unseen results the Board last drew, so the ticker can redraw once one passes 24 hours
 
 function boardLinks() {
@@ -4253,29 +4258,56 @@ function boardScopeButton(label, scope) {
   return button;
 }
 
-// Each empty reason says honestly why nothing shows and offers the way out; rebuilt only when the reason changes.
-function renderBoardEmpty(reason) {
+// Each empty reason says honestly why nothing shows and offers the way out, including matches in other scopes;
+// rebuilt only when the reason, scope or counts change.
+function renderBoardEmpty(filtered, tree) {
+  const { emptyReason: reason, counts } = filtered;
   $("board-empty").hidden = !reason;
-  if (reason === boardEmptyReason) return;
-  boardEmptyReason = reason;
+  const filtering = Boolean(boardState.project || boardState.query.trim());
+  const ctx = { needsAttention, isNewResult };
+  const otherMatches = reason && filtering ? {
+    all: boardState.scope === "all" ? 0 : filterBoardTree(tree, { ...boardState, scope: "all" }, ctx).runs.length,
+    standalone: boardState.scope === "standalone" ? 0 : filterBoardTree(tree, { ...boardState, scope: "standalone" }, ctx).standalone.length,
+  } : { all: 0, standalone: 0 };
+  const key = JSON.stringify([reason, boardState.scope, counts, otherMatches, filtering]);
+  if (key === boardEmptyKey) return;
+  boardEmptyKey = key;
   if (!reason) return;
   const actions = el("div", "board-empty-actions");
   if (reason === "no_runs") {
+    if (counts.standalone) actions.append(boardScopeButton(`View standalone (${counts.standalone})`, "standalone"));
     const inbox = el("a", "button", "Open Inbox");
     inbox.href = "/";
-    actions.append(boardScopeButton("View standalone", "standalone"), inbox);
+    actions.append(inbox);
   } else if (reason === "no_active_runs") {
-    actions.append(boardScopeButton("Show all runs", "all"), boardScopeButton("View standalone", "standalone"));
+    if (otherMatches.all) actions.append(boardScopeButton(`Show ${otherMatches.all} in All runs`, "all"));
+    else if (counts.all) actions.append(boardScopeButton(`Show all runs (${counts.all})`, "all"));
+    if (otherMatches.standalone) actions.append(boardScopeButton(`Show ${otherMatches.standalone} in Standalone`, "standalone"));
+    else if (counts.standalone) actions.append(boardScopeButton(`View standalone (${counts.standalone})`, "standalone"));
+    if (filtering) {
+      const clear = el("button", "button", "Clear filter");
+      clear.type = "button";
+      clear.addEventListener("click", () => { $("board-search").value = ""; setBoardState({ project: "", query: "" }); focusBoard(); });
+      actions.append(clear);
+    }
   } else if (reason === "no_standalone") {
-    actions.append(boardScopeButton("Show all runs", "all"));
+    if (counts.all) actions.append(boardScopeButton(`Show all runs (${counts.all})`, "all"));
+    else {
+      const inbox = el("a", "button", "Open Inbox");
+      inbox.href = "/";
+      actions.append(inbox);
+    }
   } else {
     const clear = el("button", "button", "Clear filter");
     clear.type = "button";
     clear.addEventListener("click", () => { $("board-search").value = ""; setBoardState({ project: "", query: "" }); focusBoard(); });
     actions.append(clear);
+    if (otherMatches.all) actions.append(boardScopeButton(`Show ${otherMatches.all} in All runs`, "all"));
+    if (otherMatches.standalone) actions.append(boardScopeButton(`Show ${otherMatches.standalone} in Standalone`, "standalone"));
   }
+  const matchScope = { active: "active runs", all: "runs", standalone: "standalone chats" }[boardState.scope] || "runs or chats";
   const copy = { no_runs: `No orchestrated runs in the last ${$("board-view").dataset.historyDays} days.`,
-    no_active_runs: "No active runs right now.", no_matches: "No runs or chats match this filter.",
+    no_active_runs: "No active runs right now.", no_matches: `No ${matchScope} match this filter.`,
     no_standalone: "No standalone chats right now." }[reason];
   $("board-empty").replaceChildren(el("p", "", copy), actions);
 }
@@ -4295,12 +4327,13 @@ function boardDismissButton(chat) {
   return button;
 }
 
-function boardSteps(steps) {
+function boardSteps(steps, matchedKeys = null) {
   const list = el("ol", "plan-spine run-card-steps");
   list.append(...steps.map((step) => {
     const item = subtaskRow(step);
     item.className = "run-card-step";
     item.firstChild.dataset.boardKey = step.key;
+    if (matchedKeys?.has(step.key)) item.firstChild.dataset.matched = "true";
     const dismiss = boardDismissButton(step.chat);
     if (dismiss) item.append(dismiss);
     return item;
@@ -4309,7 +4342,7 @@ function boardSteps(steps) {
 }
 
 // Settled steps fold into one native disclosure whose summary still counts unchecked edits inside it.
-function boardSettled(runKey, steps, uncheckedCount) {
+function boardSettled(runKey, steps, uncheckedCount, matchedKeys = null) {
   const details = el("details", "disclosure-row run-card-settled");
   details.dataset.runDisclosure = runKey;
   details.open = boardOpen.has(runKey);
@@ -4320,7 +4353,7 @@ function boardSettled(runKey, steps, uncheckedCount) {
   chevron.classList.add("disclosure-chevron");
   if (uncheckedCount) summary.dataset.tone = "warning";
   summary.append(lead, el("span", "row-label", `${steps.length} settled`), el("span", "row-value", uncheckedCount ? `${uncheckedCount} unchecked` : ""), chevron);
-  details.append(summary, boardSteps(steps));
+  details.append(summary, boardSteps(steps, matchedKeys));
   details.addEventListener("toggle", () => { if (details.open) boardOpen.add(runKey); else boardOpen.delete(runKey); });
   return details;
 }
@@ -4330,6 +4363,11 @@ function renderRunCard(run, tree, matchedKeys) {
   const href = `/?thread=${encodeURIComponent(key)}${threadReturn()}`;
   const card = el("article", "card run-card");
   card.dataset.runKey = key;
+  const ctx = { needsAttention, isNewResult };
+  const urgency = boardRunUrgency(run, ctx);
+  const hasFailed = run.allChats.some((chat) => chat.check_state === "failed" || chat.status === "interrupted");
+  const hasWaiting = run.allChats.some((chat) => needsAttention(chat) || (chat.status === "working" && chat.quiet));
+  card.dataset.urgency = hasFailed ? "failed" : hasWaiting ? "waiting" : urgency < 4 ? "active" : "settled";
   const state = attentionState(root);
   const status = STATUS[state] || STATUS.idle;
   const head = el("header", "run-card-head");
@@ -4349,45 +4387,58 @@ function renderRunCard(run, tree, matchedKeys) {
   const steps = run.descendants.map(({ chat, key: each, depth, inferred }) => {
     const parent = tree.parents.get(each) || root;
     return { chat, key: each, parent, depth, inferred, ordinal: chat.started_at ? ++ordinal : 0,
-      ...boardStepMeta(chat, parent, { needsAttention, isNewResult }) };
+      ...boardStepMeta(chat, parent, ctx) };
   });
-  const meta = el("p", "run-card-meta");
-  if (HARNESS_LABEL[root.harness]) meta.append(harnessPill(root.harness, HARNESS_LABEL[root.harness]));
-  meta.append(el("span", "run-card-project", projectName(root)));
-  const rollup = planSpineRollup(steps);
-  const roll = el("span", "tag tag--subtasks", rollup.text);
-  if (rollup.tone) roll.dataset.tone = rollup.tone;
-  roll.title = `Recorded sessions: ${rollup.text}`;
-  meta.append(roll);
   const latest = run.allChats.reduce((max, chat) => compareTimes(chat.updated_at || "", max) > 0 ? chat.updated_at : max, "");
+  const headEnd = el("div", "run-card-head-end");
   if (latest) {
     const age = el("span", "run-card-age", ago(latest, ""));
     age.dataset.ago = latest;
     age.dataset.short = "";
     age.title = `Last activity ${new Date(latest).toLocaleString()}`;
-    meta.append(age);
+    headEnd.append(age);
   }
-  head.append(glyph, heading, meta);
+  const meta = el("p", "run-card-meta");
+  if (HARNESS_LABEL[root.harness]) meta.append(harnessPill(root.harness, HARNESS_LABEL[root.harness]));
+  const projectIcon = icon("i-workspace");
+  projectIcon.classList.add("project-icon");
+  const project = el("span", "run-card-project");
+  project.append(projectIcon, el("span", "", projectName(root)));
+  project.title = projectName(root);
+  meta.append(project);
+  const rollup = planSpineRollup(steps);
+  const roll = el("p", "run-card-rollup");
+  const rollTag = el("span", "tag tag--subtasks", rollup.text);
+  if (rollup.tone) rollTag.dataset.tone = rollup.tone;
+  rollTag.title = `Recorded sessions: ${rollup.text}`;
+  roll.append(rollTag);
+  head.append(glyph, heading, headEnd, meta, roll);
   card.append(head);
-  // The orchestrator's own request or failed check, in its recorded words.
+  // The orchestrator's own request or failed check, in its recorded words (with pending question options when present).
   const rootDismiss = boardDismissButton(root);
   if (needsAttention(root) || root.check_state === "failed") {
     const inset = el("div", "run-card-attention");
+    inset.dataset.tone = root.check_state === "failed" && !needsAttention(root) ? "failed" : "waiting";
+    const body = el("div", "run-card-attention-body");
     const text = el("p");
     if (needsAttention(root)) text.append(el("span", "tag tag--waiting", root.question ? "Answer" : NEXT_LABEL[root.next_kind] || STATUS.waiting.label), " ");
     if (root.check_state === "failed") text.append(checkTag("failed", root.check_reason), " ");
     text.append(root.question || root.next_text || root.outcome || "");
-    inset.append(text);
+    body.append(text);
+    if (needsAttention(root) && root.question && root.options?.length) {
+      body.append(el("p", "row-options", root.options.join(" · ")));
+    }
+    inset.append(body);
     if (rootDismiss) inset.append(rootDismiss);
     card.append(inset);
   } else if (rootDismiss) {
-    // An unseen result on the orchestrator: Dismiss beside the title, a sibling of its link.
-    head.append(rootDismiss);
+    // An unseen result on the orchestrator: Dismiss beside the age on the title row, a sibling of its link.
+    headEnd.append(rootDismiss);
   }
   const spine = el("div", "run-card-spine");
   const { visible, folded, uncheckedCount } = foldSettledSteps(steps, matchedKeys);
-  if (folded.length) spine.append(boardSettled(key, folded, uncheckedCount));
-  if (visible.length) spine.append(boardSteps(visible));
+  if (folded.length) spine.append(boardSettled(key, folded, uncheckedCount, matchedKeys));
+  if (visible.length) spine.append(boardSteps(visible, matchedKeys));
   card.append(spine);
   const footer = el("footer", "run-card-footer");
   footer.append(el("span", "", subtaskMetrics(steps.map(({ chat }) => chat))
@@ -4408,49 +4459,88 @@ function boardStandaloneRow(chat) {
   link.href = `/?thread=${encodeURIComponent(chatKey(chat))}${threadReturn()}`;
   link.dataset.boardKey = chatKey(chat);
   item.querySelector(".row-dismiss")?.remove();
-  const dismiss = boardDismissButton(chat);
-  if (dismiss) item.append(dismiss);
+  const dismissal = inboxDismissal(chat);
+  if (dismissal) {
+    const what = dismissal === "reminder" ? "reminder" : "result";
+    const dismiss = el("button", "icon-button row-dismiss");
+    dismiss.type = "button";
+    dismiss.dataset.boardKey = chatKey(chat);
+    dismiss.setAttribute("aria-label", `Dismiss ${what}: ${chatName(chat)}`);
+    dismiss.title = `Dismiss ${what} (e)`;
+    const label = el("span", "row-dismiss-label", "Dismiss");
+    label.setAttribute("aria-hidden", "true");
+    dismiss.append(icon("i-bell-off"), label);
+    dismiss.addEventListener("click", () => dismissFromBoard(chat, dismissal));
+    item.append(dismiss);
+  }
   return item;
 }
 
 function renderBoardStandalone(chats) {
   const groups = groupChats(chats);
+  const nonEmpty = SECTIONS.filter(({ key }) => groups.get(key).length > 0);
+  const filtering = Boolean(boardState.project || boardState.query.trim());
   const wrap = el("div", "sections");
-  for (const { key, label } of SECTIONS) {
+  for (const { key, label } of nonEmpty) {
     const list = groups.get(key);
-    if (!list.length) continue;
+    const limit = boardVisibleRows.get(key) || SECTION_LIMIT;
     const group = el("section", "group");
     group.dataset.section = key;
     const title = el("h2", "group-title");
     title.id = `board-section-${key}`;
     group.setAttribute("aria-labelledby", title.id);
-    const content = [tone(SECTION_ICONS[key], key === "earlier" ? "muted" : key), el("span", "section-label", label),
-      el("span", "section-count", String(list.length))];
-    const open = key !== "earlier" || boardOpen.has("standalone:earlier");
-    if (key === "earlier") {
+    const heading = el("div", "section-heading");
+    heading.append(title);
+    group.append(heading);
+    const content = [tone(SECTION_ICONS[key], key === "earlier" ? "muted" : key), el("span", "section-label", label)];
+    const collapsible = nonEmpty.length > 1 || key === "earlier";
+    const open = key === "earlier"
+      ? (boardOpen.has("standalone:earlier") || filtering || nonEmpty.length === 1)
+      : !boardClosed.has(`standalone:${key}`);
+    if (collapsible) {
       const toggle = el("button", "section-toggle");
       toggle.type = "button";
-      toggle.id = "board-toggle-earlier";
+      toggle.id = `board-toggle-${key}`;
       toggle.setAttribute("aria-expanded", String(open));
-      toggle.setAttribute("aria-controls", "board-list-earlier");
+      toggle.setAttribute("aria-controls", `board-list-${key}`);
       const chevron = icon("i-chevron");
       chevron.classList.add("disclosure-chevron");
+      if (!open) content.push(el("span", "section-count", String(list.length)));
       toggle.append(...content, chevron);
       toggle.addEventListener("click", () => {
-        if (open) boardOpen.delete("standalone:earlier");
-        else boardOpen.add("standalone:earlier");
+        if (key === "earlier") {
+          if (open) boardOpen.delete("standalone:earlier");
+          else boardOpen.add("standalone:earlier");
+        } else {
+          if (open) boardClosed.add(`standalone:${key}`);
+          else boardClosed.delete(`standalone:${key}`);
+        }
         renderBoard(boardData);
-        $("board-toggle-earlier")?.focus({ preventScroll: true });
+        $(toggle.id)?.focus({ preventScroll: true });
       });
       title.append(toggle);
-    } else title.append(...content);
-    group.append(title);
+    } else {
+      title.append(...content);
+    }
     if (open) {
-      // ponytail: every row renders on each update; page Earlier like the inbox if long histories get slow.
       const rows = el("ol", "list");
       rows.id = `board-list-${key}`;
-      rows.append(...list.map(boardStandaloneRow));
+      rows.append(...list.slice(0, limit).map(boardStandaloneRow));
       group.append(rows);
+      if (list.length > limit) {
+        const hidden = list.length - limit;
+        const next = Math.min(SECTION_LIMIT, hidden);
+        const more = el("button", "button load-more", `Show ${next} more`);
+        if (hidden > next) more.append(el("span", "load-more-count", `${hidden} left`));
+        more.type = "button";
+        more.setAttribute("aria-label", `Show ${next} more ${label.toLowerCase()} chats${hidden > next ? `, ${hidden} not shown` : ""}`);
+        more.addEventListener("click", () => {
+          boardVisibleRows.set(key, limit + SECTION_LIMIT);
+          renderBoard(boardData);
+          document.querySelectorAll(`#board-content [data-section="${key}"] .row`)[limit]?.focus({ preventScroll: true });
+        });
+        group.append(more);
+      }
     }
     wrap.append(group);
   }
@@ -4460,24 +4550,25 @@ function renderBoardStandalone(chats) {
 function renderBoard(chats) {
   boardData = chats;
   // A live update rebuilds the cards, so the focused control is found again by its key: a link, Dismiss button,
-  // disclosure, a card's Open chat, or the Standalone Earlier toggle.
+  // disclosure, a card's Open chat, or a Standalone section toggle.
   const active = document.activeElement;
   const inBoard = $("board-content").contains(active);
   const focusKey = inBoard ? active.dataset.boardKey || "" : "";
   const focusTag = inBoard ? active.tagName : "";
   const focusRunKey = inBoard ? active.closest("[data-run-key]")?.dataset.runKey || "" : "";
   const focusOpen = inBoard && active.classList.contains("run-card-open");
-  const focusEarlier = inBoard && active.id === "board-toggle-earlier";
+  const focusToggleId = inBoard && active.classList.contains("section-toggle") ? active.id : "";
   const focusDisclosure = inBoard ? active.closest("[data-run-disclosure]")?.dataset.runDisclosure : "";
   boardNewKeys = chats.filter(isNewResult).map(chatKey).join("\n");
   const tree = buildRunTrees(chats);
   syncBoardProjects([...new Set(chats.map((chat) => chat.project).filter(Boolean))].sort());
+  $("board-search").placeholder = boardState.scope === "standalone" ? "Search standalone chats…" : "Search runs…";
   const filtered = filterBoardTree(tree, boardState, { needsAttention, isNewResult });
   for (const chip of document.querySelectorAll("#board-scopes .chip")) {
     chip.setAttribute("aria-pressed", String(chip.dataset.boardScope === boardState.scope));
     chip.querySelector(".board-scope-count").textContent = String(filtered.counts[chip.dataset.boardScope]);
   }
-  renderBoardEmpty(filtered.emptyReason);
+  renderBoardEmpty(filtered, tree);
   $("board-content").hidden = Boolean(filtered.emptyReason);
   if (filtered.emptyReason) $("board-content").replaceChildren();
   else if (boardState.scope === "standalone") $("board-content").replaceChildren(renderBoardStandalone(filtered.standalone));
@@ -4488,7 +4579,7 @@ function renderBoard(chats) {
   }
   const card = focusRunKey && [...$("board-content").querySelectorAll("[data-run-key]")].find((node) => node.dataset.runKey === focusRunKey);
   if (focusOpen) card ? card.querySelector(".run-card-open").focus({ preventScroll: true }) : focusBoard();
-  else if (focusEarlier) $("board-toggle-earlier")?.focus({ preventScroll: true });
+  else if (focusToggleId) $(focusToggleId)?.focus({ preventScroll: true });
   else if (focusKey) {
     const same = [...$("board-content").querySelectorAll(`${focusTag}[data-board-key]`)].find((node) => node.dataset.boardKey === focusKey);
     // A Dismiss that vanished (dismissed in another tab) hands focus to its chat, else its card, else the scope.

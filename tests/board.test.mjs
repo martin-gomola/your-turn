@@ -356,3 +356,23 @@ test('canBoardHistoryBack steps back only to the same Board view on this site', 
   assert.equal(context.canBoardHistoryBack('http://localhost:8787/?thread=x', origin, '/board'), false);
   assert.equal(context.canBoardHistoryBack('not a url', origin, '/board'), false);
 });
+
+test('superseded finished workers read as settled, not unseen new results', () => {
+  const ctx = { isNewResult: () => true };
+  assert.equal(context.boardStepKind({ status: 'done', superseded: true }, ctx), 'done');
+  assert.equal(context.boardStepKind({ status: 'done', superseded: false }, ctx), 'new');
+  // A superseded worker with a failed check still reports failed.
+  assert.equal(context.boardStepKind({ status: 'done', superseded: true, check_state: 'failed' }, ctx), 'failed');
+  // A settled root whose workers are all superseded leaves Active runs even when workers were never opened.
+  const settledRun = {
+    root: { id: 'r', status: 'done' },
+    descendants: [{ chat: { id: 'w', status: 'done', superseded: true } }],
+  };
+  settledRun.allChats = [settledRun.root, settledRun.descendants[0].chat];
+  assert.equal(context.boardRunUrgency(settledRun, { isNewResult: (chat) => chat.id === 'w' }), 4);
+  assert.equal(context.isActiveBoardRun(settledRun, { isNewResult: (chat) => chat.id === 'w' }), false);
+  // A dismissed reminder reads as "dismissed" (not "unknown") and stays neutral in the strip; a failed check still wins.
+  assert.equal(context.boardStepKind({ status: 'waiting', needs_you: true }, { needsAttention: () => false }), 'dismissed');
+  assert.equal(context.boardStepKind({ status: 'waiting', needs_you: true, check_state: 'failed' }, { needsAttention: () => false }), 'failed');
+  assert.equal(context.stepStripState({ kind: 'dismissed', checkState: '' }), 'done');
+});

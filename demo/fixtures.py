@@ -19,13 +19,17 @@ def at(minutes_ago: float) -> str:
 
 
 class Chat:
-    def __init__(self, number: int, title: str, project: str, started: float) -> None:
+    def __init__(self, number: int, title: str, project: str, started: float, *, parent_id: str = "") -> None:
         self.id = f"0d3e{number:04x}-0000-7000-8000-{number:012x}"
         self.title, self.project, self.clock, self.turn = title, project, started, 0
+        meta: dict = {
+            "id": self.id, "cwd": f"/workspace/{project}", "timestamp": at(started), "source": "vscode",
+            "model_provider": "openai", "cli_version": "0.80.0", "git": {"branch": "main"},
+        }
+        if parent_id:
+            meta["parent_thread_id"] = parent_id
         self.records: list[dict] = [
-            {"timestamp": at(started), "type": "session_meta", "payload": {
-                "id": self.id, "cwd": f"/workspace/{project}", "timestamp": at(started), "source": "vscode",
-                "model_provider": "openai", "cli_version": "0.80.0", "git": {"branch": "main"}}},
+            {"timestamp": at(started), "type": "session_meta", "payload": meta},
             {"timestamp": at(started), "type": "turn_context", "payload": {"model": "gpt-5.5", "effort": "medium"}},
         ]
 

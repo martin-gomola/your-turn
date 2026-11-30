@@ -152,7 +152,7 @@ def ready() -> list[Chat]:
 
 
 def delegated() -> list[Chat]:
-    """An orchestrator with two relay workers in <repo>/.relay/<slug>: one finished, one still running."""
+    """Orchestrated runs exercising Plan Spine and Board Run Cards: live relay, multi-step exception run, settled run, and an orphan."""
     boss = (Chat(19, "Split the payments service", "payments", 30)
             .ask("Split payments into a refunds and a payouts module; relay the pieces.")
             .think("**Briefing two relay workers**").run("git worktree add -b relay/refunds .relay/refunds HEAD"))
@@ -169,7 +169,71 @@ def delegated() -> list[Chat]:
                .think("**Untangling the payout scheduler**"))
     payouts.clock = 1.5
     payouts.edit("payments/payouts/scheduler.py")
-    return [boss, refunds, payouts]
+
+    # Active multi-step run: 4 settled steps (triggering >3 disclosure folding, 1 with unchecked edits and 1 with a nested search hit),
+    # 1 failed check step, and 1 waiting repo-matched step under an orchestrator waiting on a rollout decision.
+    checkout = (Chat(22, "Roll out checkout v2", "checkout", 90)
+                .ask("Orchestrate the checkout v2 rollout across schema, webhooks, retries, receipts, and canary flags.")
+                .think("**Briefing workers for checkout v2 rollout**"))
+    checkout.clock = 12  # later orchestrator turn after settled workers finish, without a passing check so unchecked edits stay visible
+    (checkout.think("**Reviewing worker results before opening canary traffic**")
+             .edit("checkout/rollout.py")
+             .answer("**Outcome:** Schema, webhooks, cart migration, and receipts landed; retries failed tests and canary needs a threshold.\n\n"
+                     "**Next step:** decide: fix retries first or ship canary without retries.",
+                     {"title": "Hold canary until payment retries pass, or gate retries behind a flag?",
+                      "options": ["Hold canary until retries pass", "Gate retries behind a flag"]}))
+    schema = (Chat(23, "Add checkout v2 schema", "checkout/.delegate-code/schema-v2", 85)
+              .ask("Create the checkout v2 order tables.")
+              .edit("migrations/0090_checkout_v2.sql").run("uv run pytest -q tests/schema")
+              .answer("**Outcome:** Checkout v2 schema migrated and verified.\n\n**Next step:** none."))
+    webhooks = (Chat(24, "Verify webhook HMAC signing", "checkout/.delegate-code/webhook-hmac-signing", 80)
+                .ask("Add webhook-hmac-signing verification for checkout v2 callbacks.")
+                .edit("checkout/webhooks/hmac.py", "tests/test_webhook_hmac.py").run("uv run pytest -q tests/test_webhook_hmac.py")
+                .answer("**Outcome:** webhook-hmac-signing verifies SHA-256 signatures with constant-time compare.\n\n**Next step:** none."))
+    carts = (Chat(25, "Migrate saved carts", "checkout/.delegate-code/cart-migrations", 75)
+             .ask("Backfill saved carts to the v2 item shape.")
+             .edit("checkout/carts/backfill.py").run("uv run pytest -q tests/test_carts.py")
+             .answer("**Outcome:** Saved cart backfill handles empty and multi-currency carts.\n\n**Next step:** none."))
+    receipts = (Chat(26, "Update receipt templates", "checkout/.delegate-code/receipt-templates", 70)
+                .ask("Switch email receipts to the checkout v2 line items.")
+                .edit("checkout/templates/receipt.html")
+                .answer("**Outcome:** Receipt templates render v2 line items; tests were not run.\n\n**Next step:** none."))
+    retries = (Chat(27, "Harden payment retries", "checkout", 60, parent_id=checkout.id)
+               .ask("Add idempotency keys to checkout v2 payment retries.")
+               .edit("checkout/payments/retries.py", "tests/test_retries.py")
+               .run("uv run pytest -q tests/test_retries.py", 1)
+               .answer("**Outcome:** Idempotency retry test still fails on duplicate timeout.\n\n"
+                       "**Next step:** run: uv run pytest -q tests/test_retries.py -k duplicate_timeout."))
+    canary = (Chat(28, "Wire canary feature flags", "checkout/.delegate-code/canary-flags", 50)
+              .ask("Add percentage rollout flags for checkout v2.")
+              .edit("checkout/flags.py").run("uv run pytest -q tests/test_flags.py")
+              .answer("**Outcome:** Canary flag plumbing passes tests; initial traffic share is open.\n\n"
+                      "**Next step:** answer: pick initial canary percentage.",
+                      {"title": "Start checkout v2 canary at 5% or 10% of traffic?",
+                       "options": ["5% of traffic", "10% of traffic"]}))
+
+    # Settled historical run (outside Active runs, visible in All runs).
+    warehouse = (Chat(29, "Backfill analytics warehouse", "analytics", 2_920)
+                 .ask("Backfill Q3 events into the analytics warehouse.")
+                 .edit("analytics/backfill.py").run("uv run pytest -q tests/analytics")
+                 .answer("**Outcome:** Q3 warehouse backfill completed with zero row drift.\n\n**Next step:** none."))
+    extract = (Chat(30, "Export raw event partitions", "analytics/.delegate-code/export-partitions", 2_915)
+               .ask("Export raw Q3 event partitions to parquet.")
+               .edit("analytics/export.py").run("uv run pytest -q tests/test_export.py")
+               .answer("**Outcome:** Exported 92 daily partitions.\n\n**Next step:** none."))
+    load = (Chat(31, "Load warehouse tables", "analytics/.delegate-code/load-tables", 2_905)
+            .ask("Load exported parquet partitions and verify row counts.")
+            .edit("analytics/load.py").run("uv run pytest -q tests/test_load.py")
+            .answer("**Outcome:** Loaded all partitions and matched source counts.\n\n**Next step:** none."))
+
+    # Orphaned worker whose orchestrator is not in history: must remain visible in Standalone.
+    orphan = (Chat(32, "Prune stale cache entries", "legacy-sync/.delegate-code/stale-cache", 180)
+              .ask("Remove expired entries from the legacy sync cache.")
+              .edit("legacy_sync/cache.py").run("uv run pytest -q tests/test_cache.py")
+              .answer("**Outcome:** Stale cache pruner passes tests.\n\n**Next step:** none."))
+
+    return [boss, refunds, payouts, checkout, schema, webhooks, carts, receipts, retries, canary,
+            warehouse, extract, load, orphan]
 
 
 def qa_chats() -> list[Chat]:
