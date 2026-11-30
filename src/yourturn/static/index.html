@@ -257,7 +257,11 @@ SOFTWARE.
     <!-- An orchestrator's subtasks come right after its own status: whether the delegated work is on track. -->
     <section class="group" id="subtasks-wrap" aria-labelledby="subtasks-title" hidden>
       <h2 class="group-title" id="subtasks-title">Subtasks<span class="group-count" id="subtasks-count"></span></h2>
-      <ol class="list subtasks" id="subtasks"></ol>
+      <div class="plan-spine-header">
+        <span class="plan-spine-track" aria-hidden="true"><span class="plan-spine-fill"></span></span>
+        <span class="plan-spine-order">Session-start order</span>
+      </div>
+      <ol class="list subtasks plan-spine" id="subtasks"></ol>
     </section>
 
     <section class="group" id="outcome-wrap" aria-labelledby="outcome-title" hidden>

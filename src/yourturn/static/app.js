@@ -594,6 +594,60 @@ function foldSettledSteps(steps, matchedKeys = new Set()) {
   return { visible: steps.filter((step) => !foldable(step)), folded,
     uncheckedCount: folded.filter((step) => step.checkState === "unchecked").length };
 }
+
+// Everything delegated under `key` at any depth, in session-start order, with depth counted from `key`: a root's
+// run as built, else the part of its run that hangs under `key` through the loop-free parent links.
+function runDescendants(tree, key) {
+  const run = tree.runs.find((each) => each.key === tree.rootByKey.get(key));
+  if (!run) return [];
+  if (run.key === key) return run.descendants;
+  const depthUnder = (start) => {
+    let depth = 0;
+    for (let at = start; at !== key; depth++) {
+      if (!tree.parents.has(at)) return 0;
+      at = chatKey(tree.parents.get(at));
+    }
+    return depth;
+  };
+  return run.descendants.flatMap((each) => { const depth = depthUnder(each.key); return depth ? [{ ...each, depth }] : []; });
+}
+
+// The Inbox strip shows at most `maxSegments` steps: older settled ones collapse first, so active and failed steps
+// stay visible; past that the latest steps win. Order is kept.
+function stepStripItems(steps, maxSegments = 8) {
+  if (maxSegments <= 0) return { segments: [], overflow: steps.length };
+  if (steps.length <= maxSegments) return { segments: steps, overflow: 0 };
+  let drop = steps.length - maxSegments;
+  const kept = steps.filter((step) => !(drop > 0 && step.kind === "done" && step.checkState !== "failed" && drop--));
+  const segments = kept.slice(-maxSegments);
+  return { segments, overflow: steps.length - segments.length };
+}
+
+// A strip segment's color: neutral for done and unknown, an exception color otherwise.
+function stepStripState({ kind, checkState }) {
+  if (checkState === "failed" || kind === "failed" || kind === "stopped") return "failed";
+  if (kind === "waiting" || kind === "quiet") return "waiting";
+  return kind === "working" || kind === "new" ? kind : "done";
+}
+
+// subtaskRollup over step metas: a new result is done, and a failed check counts as one even on a step that needs you.
+function planSpineRollup(steps) {
+  const count = (kind) => steps.filter((step) => kind === "failed" ? step.kind === "failed" || step.checkState === "failed"
+    : (step.kind === "new" ? "done" : step.kind) === kind).length;
+  const exceptions = Object.keys(SUBTASK_EXCEPTIONS).filter(count);
+  return {
+    text: [`${count("done")} of ${steps.length} done`, ...exceptions.map((kind) => `${count(kind)} ${SUBTASK_EXCEPTIONS[kind]}`)].join(" · "),
+    tone: exceptions[0] || "",
+  };
+}
+
+// Recorded counts for the Plan Spine header: finished is done or a new result with no failed check.
+function planSpineSummary(steps) {
+  const total = steps.length;
+  const finished = steps.filter((step) => (step.kind === "done" || step.kind === "new") && step.checkState !== "failed").length;
+  return { total, finished, percent: total ? Math.round((finished / total) * 100) : 0,
+    hasExceptions: steps.some((step) => stepStripState(step) === "failed" || stepStripState(step) === "waiting") };
+}
 // End pure triage helpers.
 const params = new URLSearchParams(location.search);
 const threadId = params.get("thread") || "";
@@ -617,7 +671,7 @@ const WORKING_SPIN_PERIOD_MS = Number.parseFloat(getComputedStyle(document.docum
 let inboxData = null;
 const inboxProgressRows = new Map();
 let inboxChildren = new Map(); // orchestrator key -> delegated chats nested under its row, from renderInbox
-let inboxRelations = new Map(); // orchestrator key -> every delegated chat, whatever the filter shows, from renderInbox
+let inboxRelations = buildRunTrees([]); // run trees over the full snapshot, whatever the filter shows, from renderInbox
 const delegateOpen = new Set(); // orchestrator keys whose finished subtasks are unfolded in the inbox
 let previousNewResultsCount = null;
 let incomingBadgeTimer = null;
@@ -927,13 +981,21 @@ function renderRow(chat, parent = null) {
     else if (state === "working" && liveUnverified(chat)) node.title = unverifiedNote(chat);
     meta.append(node);
   }
-  const subtasks = inboxRelations.get(chatKey(chat));
-  if (subtasks?.length) {
-    const rollup = subtaskRollup(subtasks.map(subtaskKind));
+  const subtasks = runDescendants(inboxRelations, chatKey(chat));
+  if (subtasks.length) {
+    const steps = subtasks.map((each) => boardStepMeta(each.chat, inboxRelations.parents.get(each.key) || null, { needsAttention, isNewResult }));
+    // A new result is finished; an unknown state stays out of the done count.
+    const rollup = planSpineRollup(steps);
     const node = el("span", "tag tag--subtasks", rollup.text);
     if (rollup.tone) node.dataset.tone = rollup.tone;
     node.title = `Subtasks: ${rollup.text}`;
-    meta.append(node);
+    // The strip repeats the roll-up as one segment per step in session-start order, so it is hidden from readers.
+    const { segments, overflow } = stepStripItems(steps, 8);
+    const strip = el("span", "step-strip");
+    strip.setAttribute("aria-hidden", "true");
+    strip.append(...segments.map((step) => { const seg = el("span", "step-strip-seg"); seg.dataset.stepState = stepStripState(step); return seg; }));
+    if (overflow) strip.append(el("span", "step-strip-more", `+${overflow}`));
+    meta.append(node, strip);
   }
   const basis = basisOf(chat);
   if (basis) {
@@ -1216,8 +1278,8 @@ function renderInbox(chats, { loading = false } = {}) {
   const delegates = deckDelegates(filterInbox(chats, searchQuery), (parent, child) => !needsAttention(child)
     && (inboxStatus ? sectionOf(parent) === inboxStatus : sectionOf(parent) !== "earlier" || sectionOf(child) === "earlier"));
   inboxChildren = delegates.children;
-  // The roll-up counts every subtask, including ones lifted to the top level or hidden by search.
-  inboxRelations = deckDelegates(chats).children;
+  // The roll-up counts every subtask at any depth, including ones lifted to the top level or hidden by search.
+  inboxRelations = buildRunTrees(chats);
   const groups = groupChats(delegates.top);
   inboxLayout = layoutOf(groups);
   // The approved inbox is a list at every width; wide screens can still open a detail pane.
@@ -2323,19 +2385,25 @@ function subtaskKind(chat) {
   return "done";
 }
 
-const SUBTASK_LABEL = { waiting: "Needs you", failed: "Check failed", stopped: "Stopped", quiet: "Quiet", working: "Working", done: "Done" };
+const SUBTASK_LABEL = { waiting: "Needs you", failed: "Check failed", stopped: "Stopped", quiet: "Quiet", working: "Working",
+  done: "Done", new: "New result", unknown: "Status unknown" };
 
-// Every chat this page knows: the inbox beside a panel, or the attention stream on a full chat page.
+// Run trees over every chat this page knows: the inbox beside a panel, or the attention stream on a full chat page.
 function chatRelations() {
-  return deckDelegates(inboxData || attentionData || []);
+  return buildRunTrees(inboxData || attentionData || []);
 }
 
-function subtaskRow(chat, kind, parent) {
+// One Plan Spine step. A finished, clean step is one quiet line; an active or exception step adds one line of what
+// it recorded last.
+function subtaskRow({ chat, kind, checkState, parent, depth, inferred, ordinal }) {
   const state = attentionState(chat);
   const link = el("a", "list-row subtask");
   link.href = `/?thread=${encodeURIComponent(chatKey(chat))}${inboxReturn}`;
   link.dataset.kind = kind;
   link.dataset.status = state;
+  const settled = kind === "done" && checkState !== "unchecked" && checkState !== "failed";
+  if (settled) link.dataset.settled = "true";
+  if (depth > 1) link.dataset.nested = "true";
   const glyph = el("span", "glyph");
   glyph.append(icon((STATUS[state] || STATUS.idle).icon));
   if (state === "working") syncSpin(glyph.querySelector("use"));
@@ -2347,15 +2415,22 @@ function subtaskRow(chat, kind, parent) {
   const title = el("span", `subtask-title${slug ? " subtask-title--slug" : ""}`, slug || chatName(chat));
   // The parent already names its agent; a subtask names its own only when it differs.
   const pill = HARNESS_LABEL[chat.harness] && chat.harness !== parent?.harness ? [harnessPill(chat.harness, HARNESS_LABEL[chat.harness])] : [];
-  const status = el("span", "subtask-state", [SUBTASK_LABEL[kind], subtaskMetrics([chat]), when].filter(Boolean).join(" · "));
-  // A failed check already is the row's state; an unchecked one is shown unless its orchestrator verified it.
-  // A Run step already says the check is still to do, as on the inbox row.
-  const checkState = effectiveCheckState(chat, parent);
-  const check = kind === "failed" || kind === "working" || (checkState === "unchecked" && chat.next_kind === "run") ? null
-    : checkTag(checkState, chat.check_reason);
-  head.append(title, ...pill, ...(check ? [check] : []), status);
-  const summary = chatSummary(chat);
-  link.append(glyph, head, ...(summary ? [el("span", "subtask-summary", summary)] : []));
+  // A failed check is always tagged, so the state line drops its duplicate label; an unchecked one is shown unless its
+  // orchestrator verified it, the step is still running, or a Run step already says the check is to do, as on the inbox row.
+  const status = el("span", "subtask-state", [kind === "failed" ? "" : SUBTASK_LABEL[kind], subtaskMetrics([chat]), when]
+    .filter(Boolean).join(" · "));
+  const check = checkState === "failed" || !(kind === "working" || (checkState === "unchecked" && chat.next_kind === "run"))
+    ? checkTag(checkState, chat.check_reason) : null;
+  // The ordinal is the session-start position, so a step with no recorded start has none.
+  const step = ordinal ? [el("span", "subtask-step", String(ordinal))] : [];
+  const match = inferred ? [el("span", "tag tag--idle", "repo match")] : [];
+  if (match.length) match[0].title = `Matched from the ${workerFolder(chat)} folder (no explicit parent_id recorded)`;
+  head.append(...step, title, ...pill, ...match, ...(check ? [check] : []), status);
+  // A sparse step still explains itself with the same honest notes the inbox row uses.
+  const summary = chatSummary(chat) || (kind === "quiet" ? quietHint(chat) : kind === "unknown" ? unknownNote(chat)
+    : kind === "working" && liveUnverified(chat) ? unverifiedNote(chat) : checkState === "failed" ? "The last recorded check failed"
+    : checkState === "unchecked" ? CHECK_REASONS[chat.check_reason] || "" : "");
+  link.append(glyph, head, ...(summary && !settled ? [el("span", "subtask-summary", summary)] : []));
   link.title = [chatName(chat), summary].filter(Boolean).join("\n");
   // Beside the inbox, a subtask opens in the same pane, like a row click.
   link.addEventListener("click", (event) => {
@@ -2370,21 +2445,27 @@ function subtaskRow(chat, kind, parent) {
 
 const parentLine = el("p", "parent-link");
 
-// An orchestrator lists its subtasks by urgency under its status; a subtask links back to its orchestrator.
+// An orchestrator lists everything delegated under it, at any depth, as a Plan Spine in session-start order under
+// its status; a subtask links back to its orchestrator.
 function renderSubtasks(thread) {
-  const { children, parents, inferred } = chatRelations();
+  const tree = chatRelations();
+  const { parents, inferred } = tree;
   const key = thread ? chatKey(thread) : "";
-  const kids = children.get(key) || [];
-  $("subtasks-wrap").hidden = kids.length === 0;
-  if (kids.length) {
-    const rows = kids.map((chat) => ({ chat, kind: subtaskKind(chat) }))
-      .sort((a, b) => SUBTASK_ORDER.indexOf(a.kind) - SUBTASK_ORDER.indexOf(b.kind));
-    const rollup = subtaskRollup(rows.map(({ kind }) => kind));
-    $("subtasks-count").textContent = [rollup.text, subtaskMetrics(kids)].filter(Boolean).join(" · ");
+  const descendants = key ? runDescendants(tree, key) : [];
+  $("subtasks-wrap").hidden = descendants.length === 0;
+  if (descendants.length) {
+    let ordinal = 0;
+    // Each step's parent is the inbox's own row for it, which carries the check fields the thread view lacks.
+    const rows = descendants.map(({ chat, key: each, depth, inferred }) => {
+      const parent = parents.get(each) || thread;
+      return { chat, parent, depth, inferred, ordinal: chat.started_at ? ++ordinal : 0,
+        ...boardStepMeta(chat, parent, { needsAttention, isNewResult }) };
+    });
+    const rollup = planSpineRollup(rows);
+    $("subtasks-count").textContent = [rollup.text, subtaskMetrics(rows.map(({ chat }) => chat))].filter(Boolean).join(" · ");
     $("subtasks-count").dataset.tone = rollup.tone;
-    // The inbox's own row for this chat, which carries the check fields the thread view lacks.
-    const parent = parents.get(chatKey(kids[0])) || thread;
-    $("subtasks").replaceChildren(...rows.map(({ chat, kind }) => subtaskRow(chat, kind, parent)));
+    document.querySelector("#subtasks-wrap .plan-spine-fill").style.width = `${planSpineSummary(rows).percent}%`;
+    $("subtasks").replaceChildren(...rows.map(subtaskRow));
   }
   const parent = parents.get(key);
   (threadId ? $("subtitle") : $("panel-subtitle")).after(parentLine);

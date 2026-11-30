@@ -8,7 +8,7 @@ const context = vm.createContext({});
 vm.runInContext('function chatKey(chat) { return chat.key || chat.id; }\n' +
   source.slice(source.indexOf('const AWAY_DIGEST_MS'), source.indexOf('// End pure triage helpers.')) +
   '\nObject.assign(this, { buildRunTrees, boardStepKind, boardStepMeta, boardRunUrgency, isActiveBoardRun, sortBoardRuns,' +
-  ' filterBoardTree, foldSettledSteps, markSuperseded });', context);
+  ' filterBoardTree, foldSettledSteps, markSuperseded, runDescendants, stepStripItems, stepStripState, planSpineSummary, planSpineRollup });', context);
 
 const ids = (chats) => Array.from(chats, (chat) => chat.id);
 const descendantIds = (run) => Array.from(run.descendants, (each) => each.key);
@@ -251,4 +251,65 @@ test('more than three settled steps fold; active, failed and matched steps stay 
   assert.equal(folded.uncheckedCount, 2);
   // Matching steps can keep the foldable count at three, which stays flat.
   assert.equal(context.foldSettledSteps(many, new Set(['a', 'h'])).folded.length, 0);
+});
+
+const strip = (kind, checkState = '', key = kind) => ({ key, kind, checkState });
+const keys = (steps) => Array.from(steps, (each) => each.key);
+
+test('stepStripItems keeps short runs whole and collapses older settled steps first', () => {
+  const few = Array.from({ length: 8 }, (_, i) => strip('done', '', `s${i}`));
+  const flat = context.stepStripItems(few);
+  assert.equal(flat.segments, few);
+  assert.equal(flat.overflow, 0);
+  const steps = [strip('done', '', 'a'), strip('waiting', '', 'b'), strip('done', '', 'c'), strip('done', 'failed', 'd'),
+    strip('done', '', 'e'), strip('working', '', 'f'), strip('done', '', 'g'), strip('unknown', '', 'h'), strip('new', '', 'i'),
+    strip('done', '', 'j')];
+  const collapsed = context.stepStripItems(steps);
+  assert.deepEqual(keys(collapsed.segments), ['b', 'd', 'e', 'f', 'g', 'h', 'i', 'j']);
+  assert.equal(collapsed.overflow, 2);
+  // More exceptions than room: the latest ones stay, in order.
+  const busy = Array.from({ length: 10 }, (_, i) => strip(i % 2 ? 'working' : 'failed', '', `x${i}`));
+  const capped = context.stepStripItems([strip('done', '', 'old'), ...busy], 8);
+  assert.deepEqual(keys(capped.segments), keys(busy.slice(-8)));
+  assert.equal(capped.overflow, 3);
+  // No room at all hides every segment rather than all-or-nothing through slice(-0).
+  const none = context.stepStripItems(few, 0);
+  assert.deepEqual([none.segments.length, none.overflow], [0, 8]);
+});
+
+test('planSpineRollup keeps a failed check visible on a step that needs you', () => {
+  assert.deepEqual({ ...context.planSpineRollup([strip('waiting', 'failed')]) }, { text: '0 of 1 done · 1 needs you · 1 failed check', tone: 'waiting' });
+  assert.deepEqual({ ...context.planSpineRollup([strip('done'), strip('new'), strip('failed', 'failed'), strip('working', 'failed'), strip('unknown')]) },
+    { text: '2 of 5 done · 2 failed check', tone: 'failed' });
+  assert.deepEqual({ ...context.planSpineRollup([strip('done'), strip('quiet'), strip('stopped')]) },
+    { text: '1 of 3 done · 1 stopped · 1 quiet', tone: 'stopped' });
+  assert.deepEqual({ ...context.planSpineRollup([]) }, { text: '0 of 0 done', tone: '' });
+});
+
+test('stepStripState colors only exceptions and never reads unknown as an exception', () => {
+  const states = [strip('done'), strip('unknown'), strip('done', 'failed'), strip('failed'), strip('stopped'),
+    strip('waiting', 'failed'), strip('waiting'), strip('quiet'), strip('working'), strip('new')].map((step) => context.stepStripState(step));
+  assert.deepEqual(states, ['done', 'done', 'failed', 'failed', 'failed', 'failed', 'waiting', 'waiting', 'working', 'new']);
+});
+
+test('planSpineSummary counts finished steps honestly', () => {
+  assert.deepEqual({ ...context.planSpineSummary([]) }, { total: 0, finished: 0, percent: 0, hasExceptions: false });
+  const summary = context.planSpineSummary([strip('done'), strip('new'), strip('done', 'failed'), strip('unknown'), strip('working'),
+    strip('done', 'unchecked')]);
+  assert.deepEqual({ ...summary }, { total: 6, finished: 3, percent: 50, hasExceptions: true });
+  assert.equal(context.planSpineSummary([strip('done'), strip('working')]).hasExceptions, false);
+});
+
+test('runDescendants returns a root run as built and a nested parent its own subtree with relative depth', () => {
+  const tree = context.buildRunTrees([
+    { id: 'root', cwd: '/r', started_at: '1' },
+    { id: 'mid', cwd: '/x', parent_id: 'root', started_at: '2' },
+    { id: 'side', cwd: '/x', parent_id: 'root', started_at: '3' },
+    { id: 'leaf', cwd: '/x', parent_id: 'mid', started_at: '4' },
+    { id: 'deep', cwd: '/x', parent_id: 'leaf', started_at: '5' },
+  ]);
+  assert.equal(context.runDescendants(tree, 'root'), tree.runs[0].descendants);
+  assert.deepEqual(Array.from(context.runDescendants(tree, 'mid'), (each) => [each.key, each.depth]), [['leaf', 1], ['deep', 2]]);
+  assert.deepEqual(context.runDescendants(tree, 'deep').length, 0);
+  assert.deepEqual(context.runDescendants(tree, 'missing').length, 0);
 });

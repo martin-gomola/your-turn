@@ -256,6 +256,14 @@ body:not([data-origin="deck"]) #thread-view .group-title > .tone { display: none
 .tag--subtasks { color: var(--color-text-muted); font-weight: var(--weight-medium); white-space: normal; }
 :is(.tag--subtasks, .group-count)[data-tone="waiting"], :is(.tag--subtasks, .group-count)[data-tone="quiet"] { color: var(--color-waiting); }
 :is(.tag--subtasks, .group-count)[data-tone="failed"], :is(.tag--subtasks, .group-count)[data-tone="stopped"] { color: var(--color-danger); }
+/* Beside the roll-up, one segment per step in session-start order: neutral when settled, colored only for an exception. */
+.step-strip { display: inline-flex; align-items: center; gap: 2px; flex: none; align-self: center; }
+.step-strip-seg { width: 10px; height: 4px; border-radius: var(--radius-pill); background: color-mix(in srgb, var(--color-text-muted) 38%, transparent); }
+.step-strip-seg[data-step-state="working"] { background: var(--color-working); }
+.step-strip-seg[data-step-state="waiting"] { background: var(--color-waiting); }
+.step-strip-seg[data-step-state="failed"] { background: var(--color-danger); }
+.step-strip-seg[data-step-state="new"] { background: var(--color-new); }
+.step-strip-more { margin-inline-start: 2px; color: var(--color-text-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .group-count { margin-inline-start: var(--space-2); color: var(--color-text-muted); font-size: var(--text-sm); font-weight: var(--weight-regular); font-variant-numeric: tabular-nums; }
 .subtask { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: center; gap: 2px var(--space-3); color: var(--color-text); text-decoration: none; }
 .subtask:hover { background: var(--color-surface-pressed); }
@@ -272,6 +280,20 @@ body:not([data-origin="deck"]) #thread-view .group-title > .tone { display: none
 .subtask:is([data-kind="waiting"], [data-kind="quiet"]) .subtask-state { color: var(--color-waiting); }
 .subtask:is([data-kind="failed"], [data-kind="stopped"]) .subtask-state { color: var(--color-danger); }
 .subtask-summary { grid-column: 2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; color: var(--color-text-muted); font-size: var(--text-sm); }
+/* Plan Spine: a calm progress track over the steps, then one hairline joining each glyph to the next. The rail runs
+   between glyphs rather than behind them, so a tinted glyph never shows it through. No dividers inside the spine. */
+.plan-spine-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); padding-inline: var(--space-2); }
+.plan-spine-track { flex: 1 1 8rem; height: 4px; overflow: hidden; border-radius: var(--radius-pill); background: var(--color-separator); }
+.plan-spine-fill { display: block; width: 0; height: 100%; border-radius: inherit; background: color-mix(in srgb, var(--color-text-muted) 60%, transparent); }
+.plan-spine-order { color: var(--color-text-muted); font-size: var(--text-xs); }
+.plan-spine > li::before { display: none; }
+.plan-spine > li:not(:last-child)::after { content: ""; position: absolute; inset-block: calc(var(--space-3) + 24px) calc(-1 * var(--space-3)); inset-inline-start: calc(var(--space-4) + 12px); width: var(--size-hairline); margin-inline-start: calc(var(--size-hairline) / -2); background: var(--color-separator); pointer-events: none; }
+.plan-spine .subtask > .glyph { position: relative; z-index: 1; }
+.subtask-step { flex: none; min-width: 1.5ch; color: var(--color-text-muted); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.subtask[data-settled="true"] { color: var(--color-text-muted); }
+.subtask[data-settled="true"] .subtask-title { font-weight: var(--weight-regular); }
+.subtask[data-settled="true"] > .glyph { grid-row: 1; opacity: .7; }
+.subtask[data-nested="true"] > :not(.glyph) { padding-inline-start: var(--space-3); }
 .parent-link { color: var(--color-text-muted); font-size: var(--text-sm); }
 .parent-link a { color: var(--color-text); text-decoration: underline; text-decoration-color: var(--color-separator); text-underline-offset: 3px; }
 .parent-link a:hover { text-decoration-color: currentColor; }

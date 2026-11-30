@@ -756,8 +756,8 @@ every name here exists.
 
 | Group | Primitives |
 | --- | --- |
-| Row | `.row`, `.row-body`, `.row-title`, `.row-description`, `.row-text`, `.row-tags`, `.row-project`, `.row-time`, `.row-dismiss`; nested `.subtask` and `.delegate-fold`; grouped `.list` with `.list-row`; `.disclosure-row` |
-| Status | `.glyph`; chat `.status-card` with `.status-head`, `.status-body`, `.status-kind`, `.status-text`, `.status-actions`; state attributes `data-section`, `data-status`, `data-quiet`, `data-check` |
+| Row | `.row`, `.row-body`, `.row-title`, `.row-description`, `.row-text`, `.row-tags`, `.row-project`, `.row-time`, `.row-dismiss`; nested `.subtask` and `.delegate-fold`; grouped `.list` with `.list-row`; `.disclosure-row`; chat Plan Spine `.plan-spine` with `.plan-spine-header`, `.plan-spine-track`, `.plan-spine-fill`, `.plan-spine-order` and `.subtask-step`, step attributes `data-settled`, `data-nested` |
+| Status | `.glyph`; chat `.status-card` with `.status-head`, `.status-body`, `.status-kind`, `.status-text`, `.status-actions`; state attributes `data-section`, `data-status`, `data-quiet`, `data-check`; Inbox `.step-strip` with `.step-strip-seg` (`data-step-state`) and `.step-strip-more` |
 | Tag & Pill | `.tag` with `.tag--waiting`, `.tag--working`, `.tag--new`, `.tag--interrupted`, `.tag--reading`, `.tag--idle`, `.tag--dismissed`, `.tag--unknown`, `.tag--subtasks`; `.harness-pill`, `.evidence-chip`, `.beta-tag` |
 | Filter & Control | `.segments` with `.segment`; `.compact-filter`, `.select-field`, `.filters`, `.chip`, `.button`, `.icon-button`, `.open-codex`, `.open-codex--primary` |
 | Card & Surface | `.card`, `.outcome-card`, `.status-card`, `.list`, `.group` with `.group-title`, `.aside-panel`, `.decision-dialog`, `.undo-toast` |
