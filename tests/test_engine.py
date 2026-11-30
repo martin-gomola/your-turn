@@ -49,6 +49,11 @@ def test_worktree_removed_only_for_a_missing_worker_folder(tmp_path: Path) -> No
     (tmp_path / ".delegate-code/here").mkdir(parents=True)
     folder.cwd = str(tmp_path / ".delegate-code/here")
     assert folder.inbox_fields()["worktree_removed"] is False
+    # Only the worktree root counts: a removed subfolder inside a live worktree is not a removed worktree.
+    (tmp_path / ".relay/live").mkdir(parents=True)
+    for cwd in [".delegate-code/here/tmp-sub", ".relay/live/src/gone", ".delegate-code/", ".delegate-code"]:
+        folder.cwd = str(tmp_path / cwd) + ("/" if cwd.endswith("/") else "")
+        assert folder.inbox_fields()["worktree_removed"] is False, cwd
 
 
 def _ts(second: int) -> str:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 from collections import deque
@@ -571,8 +572,10 @@ class TurnFolder:
             self._step(at, "tool", event.name, status="failed" if event.ok is False else "done")
 
     def worktree_removed(self) -> bool:
-        """A delegated worker whose worktree was cleaned up is settled history; only worker folders are stat'ed."""
-        return any(f"/.{name}/" in self.cwd for name in ("delegate-code", "relay")) and not Path(self.cwd).exists()
+        """A delegated worker whose worktree was cleaned up is settled history; only the worktree root
+        (<repo>/.delegate-code/<slug> or <repo>/.relay/<slug>) is stat'ed, so a removed subfolder inside it is not."""
+        match = re.search(r"/\.(?:delegate-code|relay)/+[^/]+", self.cwd)
+        return bool(match) and not Path(self.cwd[: match.end()]).exists()
 
     # -- API dicts (the JSON contract app.js reads) -------------------------------------------------
 
